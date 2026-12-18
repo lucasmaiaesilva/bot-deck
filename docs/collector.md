@@ -41,12 +41,17 @@ These are the collector settings. The [README configuration table](../README.md#
 | `BOT_DECK_INTERVAL_SECS` | `5` | `10` waits ten seconds between completed collection cycles. Values below one are clamped to one second. |
 | `BOT_DECK_ENABLE_HERDR` | `true` | `false` disables discovery and leaves `agents` null. |
 | `BOT_DECK_ENABLE_CLAUDE` | `true` | `false` skips Claude usage files. |
+| `BOT_DECK_ENABLE_CLAUDE_LIMITS` | `true` | `false` skips the Claude status-line quota cache. |
 | `BOT_DECK_ENABLE_CODEX` | `true` | `false` skips Codex usage files and quota observations. |
+| `BOT_DECK_ENABLE_OPENBOT` | `true` | `false` skips OpenBot discovery and usage. |
+| `BOT_DECK_OPENBOT_DB` | `~/Library/Application Support/OpenBot/openbot.db` | `/example/openbot/openbot.db` overrides the local SQLite database. |
+| `BOT_DECK_SQLITE_BIN` | `sqlite3` | `/example/bin/sqlite3` uses an explicit CLI executable path. |
+| `BOT_DECK_OPENBOT_ACTIVE_SECS` | `90` | `120` considers activity younger than two minutes to be working. |
 | `BOT_DECK_HERDR_BIN` | `herdr` | `/example/bin/herdr` uses that executable directly. An executable name is resolved on PATH. |
 | `BOT_DECK_CLAUDE_DIR` | `~/.claude/projects` | `/example/logs/claude/projects` overrides the Claude log root. |
 | `BOT_DECK_CODEX_DIR` | `~/.codex/sessions` | `/example/logs/codex/sessions` overrides the Codex log root. |
 | `BOT_DECK_CODEX_MATCH_MAX_AGE_SECS` | `5356800` (62 days) | `604800` limits matches to rollouts modified within the last seven days. |
-| `BOT_DECK_STATE_DIR` | OS cache directory | `/example/cache/bot-deck` stores local pane history. |
+| `BOT_DECK_STATE_DIR` | OS cache directory | `/example/cache/bot-deck` stores pane history and Claude quota observations. Use the same directory for collector and status-line commands. |
 | `BOT_DECK_CLAUDE_CONTEXT_WINDOW` | Unset | `64000` sets a single window of 64,000 tokens for every Claude card on this collector. |
 | `BOT_DECK_SHARE_NAMES` | `false` | `true` opts into sharing custom pane names when `HOME` is available. |
 | `BOT_DECK_SHARE_PROMPTS` | `false` | `true` shares the latest prompt in the supported source format. |
@@ -55,11 +60,27 @@ These are the collector settings. The [README configuration table](../README.md#
 
 Use `true` or `1` to enable a boolean. For explicit source paths, use full paths or shell-expanded paths. A literal tilde in an environment value is not expanded by the binary. The built-in log paths are resolved using the account’s home environment.
 
+## Collect OpenBot agents
+
+If the database exists, the collector uses the SQLite CLI on the agent machine to read it in read-only mode. Make sure the collector user and its PATH can access the database and the CLI. Use `BOT_DECK_OPENBOT_DB` for a non-default location or `BOT_DECK_SQLITE_BIN` for a service environment with a restricted PATH. If the query fails, the collector logs one source warning and continues with the other adapters. The adapter retries automatically after 5 seconds, doubling up to 5 minutes, so no restart is needed after correcting the SQLite path or schema. [OpenBot source reference](sources.md#openbot)
+
 ## Collector state directory
 
 By default the collector stores `panes.json` under `bot-deck` in the OS cache directory. On macOS this is `~/Library/Caches`; on Windows it is `LOCALAPPDATA`; elsewhere it uses an absolute `XDG_CACHE_HOME` or falls back to `~/.cache`. Use `BOT_DECK_STATE_DIR` to override the location. Use one collector per state directory.
 
 The file contains hashed pane identifiers and local observation timestamps. The collector updates it after successful discovery, including during a dry run. The first successful snapshot establishes a baseline; panes already open on that snapshot can join older rollouts. If a pane appears later, the previous successful snapshot bounds how early its rollout could have started. Subsequent restarts retain that bound. Missing or unreadable history starts a new baseline. If no cache directory can be resolved, observation history stays in memory.
+
+## Collect Claude usage limits
+
+Follow the [Claude usage limits setup](../README.md#claude-usage-limits) to run `bot-deck statusline` through Claude Code. Claude quotas refresh only when a Claude Code session is open, rendering its status line, and receiving limits. Run the status line and collector as the same user with the same `BOT_DECK_STATE_DIR` so the collector can read the private cache. Set `BOT_DECK_ENABLE_CLAUDE_LIMITS=false` to stop reporting these observations. [Official Claude Code status-line documentation](https://code.claude.com/docs/en/statusline)
+
+The status line keeps the previous observation when input is missing or malformed. A dry run after the hook renders can confirm how many Claude windows are available without printing the rest of the snapshot.
+
+```sh
+bot-deck collect --once --dry-run | jq '[.rates[] | select(.provider == "claude")] | length'
+```
+
+`--wrap` runs an existing command through the platform shell, sends it the original stdin, and displays its stdout. The hook accepts up to 1 MiB of input and waits up to `--wrap-timeout-ms` milliseconds (default 5000, maximum 60000) for a wrapper. If a wrapper fails to start, times out, or exceeds 64 KiB of output, or if the input exceeds 1 MiB, bot-deck prints only its built-in short status line and discards any partial wrapper output.
 
 ## Verify discovery and privacy
 

@@ -20,7 +20,7 @@ HEAD returns the corresponding GET headers with an empty body. The server does n
 
 Send a JSON object as the body and include one `Authorization: Bearer <token>` header. The scheme name is case-insensitive. The token itself is case-sensitive and must match the server’s configured value. Use a nonempty printable ASCII token of at most 256 bytes without spaces. The server compares the token in constant time.
 
-A valid machine alias has 1–80 ASCII letters, digits, hyphens, or underscores. Agent IDs must be nonempty and unique within the snapshot. Use an empty array to clear current cards. Use null to leave earlier discovery in place until it ages out. Daily values are observations keyed by UTC date. Daily observations normally merge by maximum. To request a replacement, include both `full_recount` (a list of providers) and `recount_days` (1–63 UTC dates including today). The server replaces only submitted positive counts inside that window for the listed providers. Zero values and entries outside the window merge by maximum. A `full_recount` marker without `recount_days` also merges by maximum. An omitted date does not clear its stored total. Keep a distinct alias for each machine. The shared token grants permission to submit for any valid alias. A snapshot permits up to 200 agents, two rate observations, and 63 date entries per provider. The server allows 32 machine aliases across live state and retained nonempty ledger entries. Agent IDs are capped at 128 characters, name/project/model at 120, and doing/prompt at 240.
+A valid machine alias has 1–80 ASCII letters, digits, hyphens, or underscores. Agent IDs must be nonempty and unique within the snapshot. Use an empty array to clear current cards. Use null to leave earlier discovery in place until it ages out. Daily values are observations keyed by UTC date. Daily observations normally merge by maximum. To request a replacement, include both `full_recount` (a list of providers) and `recount_days` (1–63 UTC dates including today). The server replaces only submitted positive counts inside that window for the listed providers. Zero values and entries outside the window merge by maximum. A `full_recount` marker without `recount_days` also merges by maximum. An omitted date does not clear its stored total. Keep a distinct alias for each machine. The shared token grants permission to submit for any valid alias. A snapshot permits up to 200 agents, four rate observations (up to two per provider), and 63 date entries per provider. The server allows 32 machine aliases across live state and retained nonempty ledger entries. Agent IDs are capped at 128 characters, name/project/model at 120, and doing/prompt at 240.
 
 | Status | Meaning |
 | --- | --- |
@@ -32,6 +32,16 @@ A valid machine alias has 1–80 ASCII letters, digits, hyphens, or underscores.
 | `500 Internal Server Error` | A read response could not be encoded. |
 
 An accepted ingest returns 204 even if a disk write fails. State remains available from memory and the server retries persisting it on a later ingest. A retry with the same daily values does not increase the totals twice. Discovery clocks use server receive time. The API has no cursor, pagination, or event stream. See [state lifecycle and retention](architecture.md#state-lifecycle).
+
+## Quota observations
+
+Each rate has `provider` (`claude` or `codex`), `window_minutes` (300 or 10,080), `used_percent`, and optional `resets_at` in Unix seconds. Incoming observations without `provider` are treated as Codex for legacy collectors. Responses always include the provider field.
+
+```json
+{"provider":"claude","window_minutes":300,"used_percent":24.5,"resets_at":1768474800}
+```
+
+`GET /api/state` returns the highest valid usage observation from fresh machines for each provider and window separately. A passed reset time excludes the observation. When the reset is unknown, the response uses null and the browser shows no reset label.
 
 ## curl examples
 

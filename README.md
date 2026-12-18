@@ -58,7 +58,9 @@ When several agents share your attention, a glance should tell you which one nee
 - [Quick start](#60-second-quick-start)
 - [How it works](#how-it-works)
 - [What each number means](#what-each-number-means)
+- [Sources](#sources)
 - [Configuration](#configuration)
+- [Claude usage limits](#claude-usage-limits)
 - [Agent states](#agent-states)
 - [Security model](#security-model)
 - [Troubleshooting](#troubleshooting)
@@ -75,6 +77,8 @@ flowchart LR
     H[Herdr snapshot] --> C[Collector per machine]
     A[Claude Code JSONL] --> C
     X[Codex JSONL] --> C
+    L[Claude status-line cache] --> C
+    O[OpenBot SQLite projections] --> C
     C -->|Bearer-authenticated snapshot| S[bot-deck serve]
     S --> M[Live machine state in memory]
     S --> D[Daily token totals on disk]
@@ -94,7 +98,20 @@ See the [architecture and snapshot schemas](docs/architecture.md) or the [HTTP A
 | Turns | Claude counts API calls with valid usage after message-ID deduplication, including subagent calls. Codex counts user turns from `user_message` events. |
 | Today, this month, and seven-day bars | The server sums recorded UTC dates by provider and machine. Claude contributes input, cache reads, cache creation, and output for main and subagent calls, deduplicated across resumed or forked sessions. Codex contributes increases in its cumulative total. The chart scales each provider’s seven days to its own highest daily value. |
 | Daily and monthly budget bars | Overall and Claude divide observed tokens for the UTC period by the corresponding configured token budget. A bar requires both usage and a positive budget. |
-| Codex 5-hour and weekly limits | Codex supplies `used_percent` in either rate-limit slot. The server identifies windows by `window_minutes` of 300 or 10,080 and displays the highest current observation per window across fresh machines. |
+| Codex 5-hour and weekly limits | Codex logs supply `used_percent` and optional `resets_at`. The deck shows the highest current observation per window across fresh machines. |
+| Claude 5-hour and weekly limits | The optional Claude Code status line supplies `used_percentage` and optional `resets_at` from its input. These limits appear alongside any configured Claude token budgets. |
+
+## Sources
+
+| Source | What it contributes |
+| --- | --- |
+| Herdr | Claude and Codex cards and their live pane states. |
+| Claude Code transcripts | Session usage and UTC daily totals for Claude. |
+| Codex rollouts | Session usage, UTC daily totals, and Codex limits. |
+| Claude status line | Optional Claude quota observations. |
+| OpenBot SQLite | Separate OpenBot cards, usage-based activity states, and token totals. Non-Claude OpenBot usage contributes to the overall widget. |
+
+OpenBot support uses an internal, undocumented database format. Upgrade the server before enabling OpenBot reporting so it can accept the `other` ledger provider. See the [OpenBot source reference](docs/sources.md#openbot) for the queries, deduplication, and compatibility limits.
 
 ## Configuration
 
@@ -105,7 +122,7 @@ Set environment variables directly or load `.env` from your shell. The binary do
 | `BOT_DECK_INGEST_TOKEN` | Both | Required for live HTTP | Shared bearer token, up to 256 printable ASCII bytes without spaces. |
 | `BOT_DECK_BIND` | Serve | `127.0.0.1:8787` | Listen address. The container binds all its interfaces on port 8787. |
 | `BOT_DECK_DATA_DIR` | Serve | `./data` | Directory containing `daily.json`. The container uses `/data`. |
-| `BOT_DECK_STALE_SECS` | Serve | `20` | Seconds without a successful discovery snapshot before agents look stale. |
+| `BOT_DECK_STALE_SECS` | Serve, Collect | `20` | Seconds without a successful discovery snapshot before agents look stale. The collector also keeps a failed discovery source’s last cards this long. |
 | `BOT_DECK_DROP_SECS` | Serve | `120` | Seconds without discovery before agents disappear. Must exceed the stale threshold. |
 | `BOT_DECK_OVERALL_DAILY_BUDGET` | Serve | Unset | Overall daily token budget. |
 | `BOT_DECK_OVERALL_MONTHLY_BUDGET` | Serve | Unset | Overall monthly token budget. |
@@ -116,21 +133,44 @@ Set environment variables directly or load `.env` from your shell. The binary do
 | `BOT_DECK_INTERVAL_SECS` | Collect | `5` | Seconds between collection cycles, with a minimum of one. |
 | `BOT_DECK_ENABLE_HERDR` | Collect | `true` | Enable pane discovery through Herdr. |
 | `BOT_DECK_ENABLE_CLAUDE` | Collect | `true` | Read Claude Code usage and context. |
+| `BOT_DECK_ENABLE_CLAUDE_LIMITS` | Collect | `true` | Read Claude quota observations from the local status-line cache when present. |
 | `BOT_DECK_ENABLE_CODEX` | Collect | `true` | Read Codex usage, context, and quotas. |
+| `BOT_DECK_ENABLE_OPENBOT` | Collect | `true` | Discover OpenBot agents when the database exists. |
+| `BOT_DECK_OPENBOT_DB` | Collect | `~/Library/Application Support/OpenBot/openbot.db` | OpenBot SQLite database path. |
+| `BOT_DECK_SQLITE_BIN` | Collect | `sqlite3` | SQLite CLI executable name or path. |
+| `BOT_DECK_OPENBOT_ACTIVE_SECS` | Collect | `90` | Most recent activity must be younger than this many seconds for an OpenBot card to show working. |
 | `BOT_DECK_HERDR_BIN` | Collect | `herdr` | Executable name on PATH or explicit executable path. |
 | `BOT_DECK_CLAUDE_DIR` | Collect | `~/.claude/projects` | Claude transcript root. |
 | `BOT_DECK_CODEX_DIR` | Collect | `~/.codex/sessions` | Codex session root. |
 | `BOT_DECK_CODEX_MATCH_MAX_AGE_SECS` | Collect | `5356800` (62 days) | Maximum rollout age by file modification time. |
-| `BOT_DECK_STATE_DIR` | Collect | OS cache directory | Stores local pane history so restarts keep the same matching bounds. See [state directory](docs/collector.md#collector-state-directory). |
+| `BOT_DECK_STATE_DIR` | Collect, statusline | OS cache directory | Stores local pane history and Claude quota observations. See [state directory](docs/collector.md#collector-state-directory). |
 | `BOT_DECK_CLAUDE_CONTEXT_WINDOW` | Collect | Unset | One positive window size in tokens for all Claude cards on the collector. |
 | `BOT_DECK_SHARE_NAMES` | Collect | `false` | Set to `true` to share custom pane or agent names. |
 | `BOT_DECK_SHARE_PROMPTS` | Collect | `false` | Share truncated last prompts with dashboard viewers. |
 | `BOT_DECK_SHARE_TITLES` | Collect | `false` | Share truncated terminal titles and Claude AI titles. |
 | `BOT_DECK_PRICES_JSON` | Collect | Unset | USD per million tokens by model. See the [price table format](docs/collector.md#price-table). |
 
-An unset or zero budget hides its progress bar. Codex uses its reported five-hour and weekly quota percentages. Bot-deck groups token totals by UTC date. Blank figures indicate unavailable data.
+An unset or zero budget hides its progress bar. Quota bars use the provider’s reported percentages. The five-hour reset shows time remaining and the weekly reset shows the weekday and time in the viewer’s local time zone. Blank figures indicate unavailable data.
+
+## Claude usage limits
+
+Claude Code transcripts lack subscription quotas. To share them with bot-deck, configure the Claude Code status line on the agent machine. Update the server before enabling Claude quota reporting on collectors so the server accepts both providers in one snapshot.
+
+```json
+{"statusLine": {"type": "command", "command": "/path/to/bot-deck statusline"}}
+```
+
+Keep an existing status line by wrapping its command. The wrapper forwards the original input and displays the existing command’s output. It waits up to `--wrap-timeout-ms` (default 5000). If the command fails, times out, prints more than 64 KiB, or the input exceeds 1 MiB, bot-deck prints only its generic one-line status instead, so a slow wrapped line is replaced rather than cut; raise the timeout if yours is slow.
+
+```json
+{"statusLine": {"type": "command", "command": "/path/to/bot-deck statusline --wrap '/path/to/existing-statusline'"}}
+```
+
+The cache updates only while a Claude Code session is open and rendering its status line with quota data. Use the same `BOT_DECK_STATE_DIR` for the status line and collector if overriding the default. The cache stores only quota numbers and their observation time. Claude quota observations leave the machine through the collector once the hook is enabled. [Official Claude Code status-line documentation](https://code.claude.com/docs/en/statusline)
 
 ## Agent states
+
+Cards sort by working, blocked, idle, done, unknown, then stale, with ties ordered by machine and name.
 
 | State | What you see |
 | --- | --- |
@@ -152,7 +192,7 @@ System reduced-motion settings stop all sprite and card animations. On a phone, 
 | What is opt-in | Custom pane names, last prompts, and terminal or Claude AI titles each have an opt-in. Shared text can contain sensitive content, including paths pasted into it. |
 | What the server stores | Live cards and quotas stay in memory. Per-machine daily token totals are saved to `daily.json`. |
 
-See [private deployment](docs/deployment.md) and the [security policy](SECURITY.md).
+The OpenBot adapter reads selected agent metadata, session identifiers for local deduplication, and usage and activity summaries through read-only SQLite. It reads custom names and titles only when their sharing switches are enabled. It does not extract previews or descriptions from agent metadata, and it never queries OpenBot memories, messages, or wait records. Raw identifiers and database paths stay local. See [private deployment](docs/deployment.md) and the [security policy](SECURITY.md).
 
 ## Troubleshooting
 
@@ -167,7 +207,7 @@ See [private deployment](docs/deployment.md) and the [security policy](SECURITY.
 
 ## FAQ
 
-**Why are there token totals but no cards?** Cards come from Herdr. Run the collector as the user with access to the running Herdr socket. The log adapters can report usage independently.
+**Why are there token totals but no cards?** Cards come from Herdr and OpenBot discovery. Run the collector as the user with access to the running Herdr socket or the OpenBot database. Log adapters can report usage independently.
 
 **Why is Claude’s context bar missing?** Claude logs report the current token count but may omit the context limit. Bot-deck shows the count and needs a reported limit to draw a percentage.
 
@@ -192,7 +232,7 @@ Use synthetic fixtures only. Keep local tokens, transcripts, machine names, and 
 
 ## Roadmap
 
-- Support more discovery adapters, including OpenBot once its API is documented.
+- Track OpenBot schema changes and add support for further discovery adapters.
 - Add gap and freshness indicators for usage and quotas.
 - Explore durable source cursors for very large active transcripts.
 

@@ -9,6 +9,9 @@ const nodes = new Map();
 const palette = ["#F2C14E", "#6BCB77", "#2EC4B6", "#4D96FF", "#B983FF", "#FF8FAB", "#FFD23F"];
 const states = { working: "working", blocked: "waiting for you", idle: "idle", done: "done", stale: "stale", unknown: "unknown" };
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const weeklyReset = new Intl.DateTimeFormat("en", {
+  weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const format = value => value == null ? "—" : compact.format(value).toLowerCase();
 const identity = agent => JSON.stringify([agent.machine, agent.id]);
@@ -20,6 +23,7 @@ let detailSignature;
 let lastDetail;
 let detailRequest = 0;
 let widgetSignature;
+let resetLabels = [];
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -111,6 +115,7 @@ function metric(label, value) {
 }
 
 function updateCards(agents) {
+  const scrollTop = mobile.matches ? window.scrollY : null;
   const current = new Set(agents.map(identity));
   for (const [key, node] of nodes) {
     if (!current.has(key)) {
@@ -118,10 +123,13 @@ function updateCards(agents) {
       nodes.delete(key);
     }
   }
+  // moveBefore preserves animations and focus; without it insertBefore is the fallback.
+  const canMove = typeof cards.moveBefore === "function";
   let next = cards.firstElementChild;
   for (const agent of agents) {
     const key = identity(agent);
     let node = nodes.get(key);
+    const existing = Boolean(node);
     if (!node) {
       node = $("#card").content.firstElementChild.cloneNode(true);
       sprite($(".card-sprite", node));
@@ -135,7 +143,9 @@ function updateCards(agents) {
       });
       nodes.set(key, node);
     }
+    // Real DOM order keeps tab order equal to visual order. Nodes are touched only when their position changed.
     if (node === next) next = next.nextElementSibling;
+    else if (existing && canMove) cards.moveBefore(node, next);
     else cards.insertBefore(node, next);
     if (node.dataset.state !== agent.status) node.dataset.state = agent.status;
     node.classList.toggle("selected", key === selected);
@@ -153,6 +163,7 @@ function updateCards(agents) {
     write($(".status", node), label);
     bar($(".context", node), used, "Context " + Math.round(used) + "%");
   }
+  if (scrollTop != null && window.scrollY !== scrollTop) window.scrollTo({ top: scrollTop, behavior: "instant" });
 }
 
 function cardName(agent) {
@@ -176,10 +187,36 @@ function limit(title, value, description) {
   return block;
 }
 
-function widgets(state) {
+function resetText(rate, now) {
+  if (!Number.isFinite(rate.resets_at)) return "";
+  const reset = new Date(rate.resets_at * 1000);
+  const delta = reset.getTime() - now;
+  if (!Number.isFinite(delta) || delta <= 0) return "";
+  if (rate.window_minutes === 300) {
+    const minutes = Math.ceil(delta / 60000);
+    const hours = Math.floor(minutes / 60);
+    return "resets in " + (hours ? hours + "h " : "") + (minutes % 60) + "m";
+  }
+  const parts = Object.fromEntries(weeklyReset.formatToParts(reset).map(({ type, value }) => [type, value]));
+  return "resets " + parts.weekday + " " + parts.hour + ":" + parts.minute;
+}
+
+function updateResetLabels(now = Date.now()) {
+  for (const { label, rate } of resetLabels) {
+    const text = resetText(rate, now);
+    write(label, text);
+    label.hidden = !text;
+  }
+}
+
+function widgets(state, now = Date.now()) {
   const signature = JSON.stringify([state.widgets, state.rates]);
-  if (signature === widgetSignature) return;
+  if (signature === widgetSignature) {
+    updateResetLabels(now);
+    return;
+  }
   widgetSignature = signature;
+  resetLabels = [];
   const blocks = state.widgets.map(widget => {
     const block = element("article", "widget " + widget.label);
     const name = element("h3");
@@ -209,12 +246,7 @@ function widgets(state) {
     graph.append(spark, element("div", "label", "last 7 days"));
     block.append(graph);
     const limits = element("div", "limits");
-    if (widget.label === "codex") {
-      for (const rate of state.rates) {
-        const title = rate.window_minutes === 300 ? "5-hour limit" : "weekly limit";
-        limits.append(limit(title, rate.used_percent, Number(rate.used_percent.toFixed(1)) + "%"));
-      }
-    } else {
+    if (widget.label !== "codex") {
       for (const [title, value, budget] of [
         ["daily tokens", widget.today, widget.daily_budget],
         ["monthly tokens", widget.month, widget.monthly_budget],
@@ -223,10 +255,22 @@ function widgets(state) {
         if (used != null) limits.append(limit(title, used, Math.round(used) + "% · " + format(value) + " / " + format(budget)));
       }
     }
+    for (const rate of state.rates) {
+      if ((rate.provider ?? "codex") !== widget.label) continue;
+      const title = rate.window_minutes === 300 ? "5-hour limit" : "weekly limit";
+      const quota = limit(title, rate.used_percent, Number(rate.used_percent.toFixed(1)) + "%");
+      if (Number.isFinite(rate.resets_at)) {
+        const label = element("div", "limit-reset");
+        resetLabels.push({ label, rate });
+        quota.append(label);
+      }
+      limits.append(quota);
+    }
     if (limits.children.length) block.append(limits);
     return block;
   });
   $("#widgets").replaceChildren(...blocks);
+  updateResetLabels(now);
 }
 
 function render(state) {
@@ -303,6 +347,7 @@ async function poll() {
   } catch {
     write(connection, "dashboard disconnected");
     connection.dataset.offline = "";
+    updateResetLabels();
   } finally {
     setTimeout(poll, 3000);
   }

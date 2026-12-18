@@ -2,6 +2,7 @@ mod collector;
 mod config;
 mod model;
 mod server;
+mod statusline;
 
 use clap::{Parser, Subcommand};
 
@@ -18,6 +19,15 @@ enum Command {
     Serve {
         #[arg(long)]
         demo: bool,
+    },
+    /// Render a Claude Code status line and cache observed usage limits.
+    Statusline {
+        /// Run an existing status-line command with the same JSON input.
+        #[arg(long, value_name = "COMMAND")]
+        wrap: Option<String>,
+        /// Milliseconds to wait for the wrapped command before using the built-in line.
+        #[arg(long, default_value_t = statusline::DEFAULT_WRAP_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=60000))]
+        wrap_timeout_ms: u64,
     },
     /// Report local agent activity.
     Collect {
@@ -37,6 +47,17 @@ enum Command {
 fn main() {
     let result = match Cli::parse().command {
         Command::Serve { demo } => server::run(demo),
+        Command::Statusline {
+            wrap,
+            wrap_timeout_ms,
+        } => {
+            statusline::run(
+                wrap.as_deref(),
+                std::time::Duration::from_millis(wrap_timeout_ms),
+            );
+            Ok(())
+        }
+
         Command::Collect {
             once,
             dry_run,

@@ -20,6 +20,7 @@ pub enum Provider {
     Claude,
     Codex,
     Openbot,
+    Other,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -40,11 +41,37 @@ pub struct Agent {
     pub cost: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum RateProvider {
+    Claude,
+    #[default]
+    Codex,
+}
+
+pub const FIVE_HOUR_MINUTES: u32 = 300;
+pub const WEEKLY_MINUTES: u32 = 10080;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Rate {
+    #[serde(default)]
+    pub provider: RateProvider,
     pub used_percent: f64,
     pub window_minutes: u32,
     pub resets_at: Option<i64>,
+}
+
+impl Rate {
+    pub fn is_valid_at(&self, now: i64) -> bool {
+        matches!(self.window_minutes, FIVE_HOUR_MINUTES | WEEKLY_MINUTES)
+            && self.used_percent.is_finite()
+            && self.used_percent >= 0.
+            && self.resets_at.is_none_or(|reset| reset > now)
+    }
+
+    pub fn within_window(&self, observed_at: i64, now: i64) -> bool {
+        (0..i64::from(self.window_minutes) * 60).contains(&now.saturating_sub(observed_at))
+    }
 }
 
 pub const RETENTION_DAYS: u64 = 62;

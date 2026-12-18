@@ -150,3 +150,130 @@ test("detail fetches only the selected card and ignores out-of-order replies", a
   await dismissed;
   assert.deepEqual(context.updates, [second]);
 });
+
+test("quota resets use relative hours and minutes or a local weekday and time", () => {
+  const { context } = loadApp();
+  const tuesday = new Date(2026, 0, 6, 18, 22);
+  context.weeklyAt = tuesday.getTime() / 1000;
+  assert.equal(runInContext("resetText({ window_minutes: 300, resets_at: 8040 }, 0)", context),
+    "resets in 2h 14m");
+  assert.equal(runInContext("resetText({ window_minutes: 10080, resets_at: weeklyAt }, 0)", context),
+    "resets Tue 18:22");
+  assert.equal(runInContext("resetText({ window_minutes: 300, resets_at: 100 }, 100001)", context), "");
+  assert.equal(runInContext("resetText({ window_minutes: 10080, resets_at: 100 }, 100000)", context), "");
+  assert.equal(runInContext("resetText({ window_minutes: 300, resets_at: null }, 0)", context), "");
+});
+
+test("provider limits supplement Claude budgets and refresh reset labels without replacing widgets", () => {
+  const { context, widgets } = loadApp();
+  const usage = { today: 25, month: 40, week: Array(7).fill(25) };
+  context.state = {
+    widgets: [
+      { ...usage, label: "claude", daily_budget: 100 },
+      { ...usage, label: "codex" },
+    ],
+    rates: [
+      { provider: "claude", window_minutes: 300, used_percent: 12, resets_at: 8040 },
+      { provider: "claude", window_minutes: 10080, used_percent: 21, resets_at: null },
+      { window_minutes: 300, used_percent: 54, resets_at: 3600 },
+    ],
+  };
+  runInContext("widgets(state, 0)", context);
+  const [claude, codex] = widgets.children;
+  const quotaBlocks = article => article.children.find(child => child.className === "limits").children;
+  assert.deepEqual(quotaBlocks(claude).map(quota => quota.children[0].children[0].textContent),
+    ["daily tokens", "5-hour limit", "weekly limit"]);
+  assert.equal(quotaBlocks(codex).length, 1);
+  const label = quotaBlocks(claude)[1].children[2];
+  assert.equal(label.textContent, "resets in 2h 14m");
+  assert.equal(quotaBlocks(claude)[2].children.length, 2);
+  runInContext("widgets(state, 60000)", context);
+  assert.equal(widgets.children[0], claude);
+  assert.equal(label.textContent, "resets in 2h 13m");
+  runInContext("widgets(state, 8040000)", context);
+  assert.equal(widgets.children[0], claude);
+  assert.equal(label.hidden, true);
+  assert.equal(label.textContent, "");
+});
+
+test("reordering existing cards preserves their nodes, motion, selection, and scroll", () => {
+  const { context } = loadApp({ mobile: true });
+  const first = { id: "first", machine: "dev-node", name: "Alpha", origin: "claude", status: "working" };
+  const second = { id: "second", machine: "dev-node", name: "Beta", origin: "codex", status: "idle" };
+  const makeCard = () => {
+    const card = new Element("button");
+    card.classList = { toggle: (key, value) => { card[key] = value; } };
+    card.querySelector = () => new Element("span");
+    return card;
+  };
+  const a = makeCard();
+  const b = makeCard();
+  a.dataset.state = "working";
+  b.dataset.state = "idle";
+  b.animation = { currentTime: 42 };
+  const window = { scrollY: 420, scrollTo({ top }) { this.scrollY = top; } };
+  Object.assign(context, { first, second, a, b, window });
+  const grid = runInContext("cards", context);
+  grid.children = [a, b];
+  Object.defineProperty(grid, "firstElementChild", { get: () => grid.children[0] ?? null });
+  for (const card of grid.children) {
+    Object.defineProperty(card, "nextElementSibling", {
+      get: () => grid.children[grid.children.indexOf(card) + 1] ?? null,
+    });
+  }
+  grid.insertBefore = () => assert.fail("reordering must not detach existing nodes");
+  let moves = 0;
+  grid.moveBefore = (card, next) => {
+    moves++;
+    grid.children.splice(grid.children.indexOf(card), 1);
+    grid.children.splice(grid.children.indexOf(next), 0, card);
+    window.scrollY = 380;
+  };
+  runInContext("nodes.set(identity(first), a); nodes.set(identity(second), b); selected = identity(second); opened = true", context);
+  runInContext("updateCards([second, first]); updateCards([second, first])", context);
+  assert.equal(moves, 1);
+  assert.equal(grid.children[0], b);
+  assert.equal(grid.children[1], a);
+  assert.equal(b.animation.currentTime, 42);
+  assert.equal(b["aria-pressed"], "true");
+  assert.equal(window.scrollY, 420);
+});
+
+test("without moveBefore, cards are reordered in the DOM only when their position changed", () => {
+  const { context } = loadApp();
+  const agents = ["a", "b", "c"].map(id => ({ id, machine: "dev-node", name: id, origin: "claude", status: "idle" }));
+  const makeCard = () => {
+    const card = new Element("button");
+    card.classList = { toggle: () => {} };
+    card.querySelector = () => new Element("span");
+    card.style = {};
+    return card;
+  };
+  const [a, b, c] = [makeCard(), makeCard(), makeCard()];
+  Object.assign(context, { agents, a, b, c });
+  const grid = runInContext("cards", context);
+  grid.children = [a, b, c];
+  Object.defineProperty(grid, "firstElementChild", { get: () => grid.children[0] ?? null });
+  for (const card of [a, b, c]) {
+    Object.defineProperty(card, "nextElementSibling", {
+      get: () => grid.children[grid.children.indexOf(card) + 1] ?? null,
+    });
+  }
+  let inserts = 0;
+  grid.insertBefore = (card, next) => {
+    inserts++;
+    grid.children.splice(grid.children.indexOf(card), 1);
+    grid.children.splice(next ? grid.children.indexOf(next) : grid.children.length, 0, card);
+  };
+  grid.moveBefore = undefined;
+  runInContext("agents.forEach((agent, i) => nodes.set(identity(agent), [a, b, c][i]))", context);
+  runInContext("updateCards(agents)", context);
+  assert.equal(inserts, 0);
+  context.agents = [agents[2], agents[0], agents[1]];
+  runInContext("updateCards(agents)", context);
+  assert.deepEqual(grid.children, [c, a, b]);
+  assert.equal(inserts, 1);
+  runInContext("updateCards(agents)", context);
+  assert.equal(inserts, 1);
+  assert.ok([a, b, c].every(card => card.style.order === undefined));
+});

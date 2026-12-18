@@ -1,9 +1,12 @@
+mod openbot;
+
 use crate::{
     config::{self, Result},
     model::{
-        Agent, Daily, MAX_LABEL, MAX_SHARED_TEXT, Price, Provider, RETENTION_DAYS, Rate, Snapshot,
-        Status, Usage, recount_cutoff,
+        Agent, Daily, MAX_AGENTS, MAX_LABEL, MAX_SHARED_TEXT, Price, Provider, RETENTION_DAYS,
+        Rate, Snapshot, Status, Usage, recount_cutoff,
     },
+    statusline,
 };
 use chrono::{DateTime, Days, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,10 @@ struct Report {
     claude_files: usize,
     subagent_files: usize,
     complete_daily: Vec<Provider>,
+    claude_rates: Vec<Rate>,
+    claude_session_ids: HashSet<String>,
+    codex_session_ids: HashSet<String>,
+    openbot_agents: Option<Vec<Agent>>,
 }
 
 #[derive(Deserialize)]
@@ -77,7 +84,7 @@ fn parse_herdr(bytes: &[u8]) -> Result<Vec<Pane>> {
         .agents
         .into_iter()
         .filter_map(|entry| serde_json::from_value::<Pane>(entry).ok())
-        .filter(|pane| pane.agent != Provider::Openbot)
+        .filter(|pane| matches!(pane.agent, Provider::Claude | Provider::Codex))
         .collect())
 }
 
@@ -137,6 +144,42 @@ impl PaneHistory {
     }
 }
 
+fn source_output(command: &mut Command) -> Result<Vec<u8>> {
+    const CAP: u64 = 4 * 1024 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("Missing source stdout")?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = stdout.take(CAP + 1).read_to_end(&mut output);
+        let _ = sender.send(result.map(|_| output));
+    });
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err("Source command failed".into());
+            }
+            let output = receiver.recv_timeout(TIMEOUT.saturating_sub(start.elapsed()))??;
+            if output.len() as u64 > CAP {
+                return Err("Source output exceeds limit".into());
+            }
+            return Ok(output);
+        }
+        if start.elapsed() >= TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Source command timed out".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 struct Herdr {
     history: PaneHistory,
     state_path: Option<PathBuf>,
@@ -149,34 +192,9 @@ impl Source for Herdr {
     }
 
     fn read(&mut self, report: &mut Report) -> Result<()> {
-        let mut child = Command::new(config::get("HERDR_BIN").unwrap_or_else(|| "herdr".into()))
-            .args(["api", "snapshot"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().ok_or("Missing herdr stdout")?;
-        let reader = thread::spawn(move || {
-            let mut output = Vec::new();
-            stdout.take(4 * 1024 * 1024).read_to_end(&mut output)?;
-            Ok::<_, std::io::Error>(output)
-        });
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err("herdr command failed".into());
-                }
-                break;
-            }
-            if start.elapsed() >= Duration::from_secs(4) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("herdr timed out".into());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let output = reader.join().map_err(|_| "herdr reader failed")??;
+        let mut command = Command::new(config::get("HERDR_BIN").unwrap_or_else(|| "herdr".into()));
+        command.args(["api", "snapshot"]);
+        let output = source_output(&mut command)?;
         let mut panes = parse_herdr(&output)?;
         self.history.observe(&mut panes, SystemTime::now());
         if let Some(path) = &self.state_path {
@@ -187,6 +205,58 @@ impl Source for Herdr {
             self.save_failed = failed;
         }
         report.panes = Some(panes);
+        Ok(())
+    }
+}
+
+/// Last known cards from one discovery source, reused briefly when that source fails.
+#[derive(Default)]
+struct Carry {
+    cards: Option<(Vec<Agent>, Instant)>,
+}
+
+impl Carry {
+    fn resolve(
+        &mut self,
+        fresh: Option<Vec<Agent>>,
+        now: Instant,
+        window: Duration,
+    ) -> Option<Vec<Agent>> {
+        if let Some(cards) = fresh {
+            self.cards = Some((cards.clone(), now));
+            return Some(cards);
+        }
+        match &self.cards {
+            Some((cards, at)) if now.saturating_duration_since(*at) < window => Some(cards.clone()),
+            _ => {
+                self.cards = None;
+                None
+            }
+        }
+    }
+}
+
+/// Keeps the server's agent limit, preferring cards that need attention.
+fn cap_agents(agents: &mut Vec<Agent>) -> bool {
+    if agents.len() <= MAX_AGENTS {
+        return false;
+    }
+    agents.sort_by_key(|agent| !matches!(agent.status, Status::Working | Status::Blocked));
+    agents.truncate(MAX_AGENTS);
+    true
+}
+
+struct ClaudeLimits {
+    path: PathBuf,
+}
+
+impl Source for ClaudeLimits {
+    fn name(&self) -> &'static str {
+        "claude-limits"
+    }
+
+    fn read(&mut self, report: &mut Report) -> Result<()> {
+        report.claude_rates = statusline::read_rates(&self.path, Utc::now().timestamp());
         Ok(())
     }
 }
@@ -312,6 +382,7 @@ struct ParsedLog {
 
 #[derive(Default)]
 struct ClaudeRecords {
+    session_ids: HashSet<String>,
     entries: BTreeMap<String, Assistant>,
     days: BTreeSet<chrono::NaiveDate>,
     anonymous: Vec<Assistant>,
@@ -339,6 +410,9 @@ impl Assistant {
 
 impl ClaudeRecords {
     fn read(&mut self, line: Value, share_prompts: bool, subagent: bool) {
+        if let Some(id) = line["sessionId"].as_str() {
+            self.session_ids.insert(id.into());
+        }
         let sidechain = subagent || line["isSidechain"].as_bool() == Some(true);
         match line["type"].as_str() {
             Some("last-prompt") if share_prompts && !sidechain => {
@@ -571,7 +645,7 @@ impl Source for Logs {
         match self.provider {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
-            Provider::Openbot => "openbot",
+            Provider::Openbot | Provider::Other => "openbot",
         }
     }
 
@@ -644,12 +718,17 @@ impl Source for Logs {
                 }
             }
             if let Some((parent, _)) = kind {
+                report.claude_session_ids.insert(parent.clone());
+                report
+                    .claude_session_ids
+                    .extend(cached.source.claude.session_ids.iter().cloned());
                 claude.entry(parent).or_default().push(path);
                 continue;
             }
             let mut session = cached.source.codex.clone();
             session.modified = cached.modified;
             if let Some(id) = &session.id {
+                report.codex_session_ids.insert(id.clone());
                 let entry = codex.entry(id.clone()).or_default();
                 if session.modified >= entry.modified {
                     *entry = session;
@@ -758,7 +837,7 @@ fn refresh_file(
         |line| match provider {
             Provider::Claude => cached.source.claude.read(line, share_prompts, subagent),
             Provider::Codex => codex_line(&mut cached.source.codex, line, share_prompts),
-            Provider::Openbot => {}
+            Provider::Openbot | Provider::Other => {}
         },
     )?;
     cached.modified = modified;
@@ -782,12 +861,8 @@ fn estimate(session: &Session, prices: &BTreeMap<String, Price>) -> Option<f64> 
 
 impl Pane {
     fn key(&self) -> String {
-        // FNV-1a over a JSON pair avoids Rust's unspecified DefaultHasher algorithm.
         let encoded = serde_json::json!([self.workspace_id, self.pane_id]).to_string();
-        let hash = encoded.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
-        format!("{hash:016x}")
+        stable_id(encoded.as_bytes())
     }
 }
 
@@ -867,7 +942,7 @@ fn matches(
                                 && recent(session)
                                 && claimed.insert(candidate)
                         }
-                        Provider::Openbot => false,
+                        Provider::Openbot | Provider::Other => false,
                     }
             });
     }
@@ -896,34 +971,57 @@ fn matches(
     matches
 }
 
-fn join(pane: &Pane, session: Option<&Session>, options: &DisplayOptions<'_>) -> Agent {
-    let usage = session.and_then(|s| s.usage);
-    let project = project_name(&pane.cwd, options.home);
-    let id = pane.key();
+fn display_name(
+    name: Option<&str>,
+    cwd: &Path,
+    project: Option<&str>,
+    kind: &str,
+    short_id: &str,
+    options: &DisplayOptions<'_>,
+) -> String {
     let home_basename = options
         .home
         .and_then(Path::file_name)
         .and_then(|part| part.to_str());
-    let cwd_basename = pane.cwd.file_name().and_then(|part| part.to_str());
+    let cwd_basename = cwd.file_name().and_then(|part| part.to_str());
+    name.filter(|name| {
+        options.home.is_some()
+            && options.names
+            && !name.trim().is_empty()
+            && !name.contains(['/', '\\'])
+    })
+    .filter(|name| {
+        project.is_some() || (Some(*name) != home_basename && Some(*name) != cwd_basename)
+    })
+    .map(|name| clean(name, MAX_LABEL))
+    .unwrap_or_else(|| format!("{kind} {short_id}"))
+}
+
+fn stable_id(bytes: &[u8]) -> String {
+    // FNV-1a keeps identifiers stable across Rust and process versions.
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
+fn join(pane: &Pane, session: Option<&Session>, options: &DisplayOptions<'_>) -> Agent {
+    let usage = session.and_then(|s| s.usage);
+    let project = project_name(&pane.cwd, options.home);
+    let id = pane.key();
     let kind = match pane.agent {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
-        Provider::Openbot => "OpenBot",
+        Provider::Openbot | Provider::Other => "OpenBot",
     };
-    let name = pane
-        .name
-        .as_deref()
-        .filter(|name| {
-            options.home.is_some()
-                && options.names
-                && !name.trim().is_empty()
-                && !name.contains(['/', '\\'])
-        })
-        .filter(|name| {
-            project.is_some() || (Some(*name) != home_basename && Some(*name) != cwd_basename)
-        })
-        .map(|name| clean(name, MAX_LABEL))
-        .unwrap_or_else(|| format!("{kind} {}", &id[..8]));
+    let name = display_name(
+        pane.name.as_deref(),
+        &pane.cwd,
+        project.as_deref(),
+        kind,
+        &id[..8],
+        options,
+    );
     Agent {
         id,
         name,
@@ -980,18 +1078,11 @@ fn current_rates(sessions: &[Session], now: DateTime<Utc>) -> Vec<Rate> {
     let mut by_window = BTreeMap::new();
     for session in sessions {
         for rate in &session.rates {
-            let valid = match rate.resets_at {
-                Some(reset) => now.timestamp() < reset,
-                None => session.rate_at.is_some_and(|at| {
-                    let age = now.signed_duration_since(at).num_seconds();
-                    (0..i64::from(rate.window_minutes) * 60).contains(&age)
-                }),
-            };
-            if valid
-                && matches!(rate.window_minutes, 300 | 10080)
-                && rate.used_percent.is_finite()
-                && rate.used_percent >= 0.
-            {
+            let current = rate.resets_at.is_some()
+                || session
+                    .rate_at
+                    .is_some_and(|at| rate.within_window(at.timestamp(), now.timestamp()));
+            if current && rate.is_valid_at(now.timestamp()) {
                 let ranked = ((session.rate_at, session.modified), rate);
                 let entry = by_window.entry(rate.window_minutes).or_insert(ranked);
                 if ranked.0 > entry.0 {
@@ -1044,7 +1135,14 @@ pub fn run(once: bool, dry_run: bool, recount_days: Option<u64>) -> Result<()> {
         .transpose()
         .map_err(|_| "Invalid BOT_DECK_PRICES_JSON")?
         .unwrap_or_default();
-    let mut sources: Vec<Box<dyn Source>> = Vec::new();
+    let options = DisplayOptions {
+        home: home.as_deref(),
+        names,
+        titles,
+        claude_window: (window > 0).then_some(window),
+        prices: &prices,
+    };
+    let mut sources: Vec<Box<dyn Source + '_>> = Vec::new();
     if config::flag("ENABLE_HERDR", true) {
         let state_path = config::state_dir().map(|dir| dir.join("panes.json"));
         let history = state_path
@@ -1081,6 +1179,28 @@ pub fn run(once: bool, dry_run: bool, recount_days: Option<u64>) -> Result<()> {
         }));
     }
 
+    if config::flag("ENABLE_CLAUDE_LIMITS", true)
+        && let Some(directory) = config::state_dir()
+    {
+        sources.push(Box::new(ClaudeLimits {
+            path: directory.join(statusline::CACHE_FILE),
+        }));
+    }
+
+    if config::flag("ENABLE_OPENBOT", true)
+        && let Some(database) = config::get("OPENBOT_DB").map(PathBuf::from).or_else(|| {
+            home.as_deref()
+                .map(|home| home.join("Library/Application Support/OpenBot/openbot.db"))
+        })
+    {
+        sources.push(Box::new(openbot::OpenBot::new(
+            database,
+            config::get("SQLITE_BIN").unwrap_or_else(|| "sqlite3".into()),
+            Duration::from_secs(config::number("OPENBOT_ACTIVE_SECS", 90)?),
+            &options,
+        )));
+    }
+
     let destination = if dry_run {
         None
     } else {
@@ -1103,6 +1223,9 @@ pub fn run(once: bool, dry_run: bool, recount_days: Option<u64>) -> Result<()> {
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .into();
+    let stale = Duration::from_secs(config::number("STALE_SECS", 20)?);
+    let (mut herdr_carry, mut openbot_carry) = (Carry::default(), Carry::default());
+    let mut truncating = false;
     loop {
         let mut report = Report::default();
         for source in &mut sources {
@@ -1110,15 +1233,8 @@ pub fn run(once: bool, dry_run: bool, recount_days: Option<u64>) -> Result<()> {
                 eprintln!("bot-deck: {} source unavailable", source.name());
             }
         }
-        let options = DisplayOptions {
-            home: home.as_deref(),
-            names,
-            titles,
-            claude_window: (window > 0).then_some(window),
-            prices: &prices,
-        };
         let mut joined_count = 0;
-        let agents = report.panes.map(|panes| {
+        let herdr_cards: Option<Vec<Agent>> = report.panes.map(|panes| {
             let joined = matches(&panes, &report.sessions, SystemTime::now(), recency);
             joined_count = joined.iter().flatten().count();
             panes
@@ -1129,6 +1245,24 @@ pub fn run(once: bool, dry_run: bool, recount_days: Option<u64>) -> Result<()> {
                 })
                 .collect()
         });
+        // A failed discovery source keeps its last cards for the stale window, so the other
+        // source's success does not clear them.
+        let tick = Instant::now();
+        let herdr_cards = herdr_carry.resolve(herdr_cards, tick, stale);
+        let openbot_cards = openbot_carry.resolve(report.openbot_agents, tick, stale);
+        let mut agents = match (herdr_cards, openbot_cards) {
+            (None, None) => None,
+            (first, second) => Some(first.into_iter().chain(second).flatten().collect()),
+        };
+        if let Some(agents) = &mut agents {
+            let capped = cap_agents(agents);
+            if capped && !truncating {
+                eprintln!(
+                    "bot-deck: more than {MAX_AGENTS} agents; sending working and blocked first"
+                );
+            }
+            truncating = capped;
+        }
         let now = Utc::now();
         let (daily, full_recount) = select_daily(
             report.daily,
@@ -1143,7 +1277,11 @@ pub fn run(once: bool, dry_run: bool, recount_days: Option<u64>) -> Result<()> {
             daily,
             recount_days: recount_days.filter(|_| !full_recount.is_empty()),
             full_recount,
-            rates: current_rates(&report.sessions, now),
+            rates: report
+                .claude_rates
+                .into_iter()
+                .chain(current_rates(&report.sessions, now))
+                .collect(),
         };
         if dry_run {
             eprintln!(
@@ -1230,6 +1368,70 @@ mod tests {
             claude_window: None,
             prices,
         }
+    }
+
+    fn card(id: &str, status: Status) -> Agent {
+        Agent {
+            id: id.into(),
+            name: id.into(),
+            origin: Provider::Openbot,
+            status,
+            project: None,
+            doing: None,
+            prompt: None,
+            model: None,
+            context: None,
+            window: None,
+            output: None,
+            cache_read: None,
+            turns: None,
+            cost: None,
+        }
+    }
+
+    #[test]
+    fn combined_agents_are_capped_keeping_working_and_blocked_first() {
+        let mut agents: Vec<Agent> = (0..MAX_AGENTS)
+            .map(|index| card(&format!("idle-{index}"), Status::Idle))
+            .collect();
+        agents.push(card("late-working", Status::Working));
+        agents.push(card("late-blocked", Status::Blocked));
+        assert!(cap_agents(&mut agents));
+        assert_eq!(agents.len(), MAX_AGENTS);
+        assert!(agents.iter().any(|agent| agent.id == "late-working"));
+        assert!(agents.iter().any(|agent| agent.id == "late-blocked"));
+        assert!(!cap_agents(&mut agents));
+    }
+
+    #[test]
+    fn failed_source_keeps_last_cards_only_for_the_stale_window() {
+        let window = Duration::from_secs(20);
+        let start = Instant::now();
+        let mut carry = Carry::default();
+        assert!(carry.resolve(None, start, window).is_none());
+        let fresh = carry.resolve(Some(vec![card("kept", Status::Idle)]), start, window);
+        assert_eq!(fresh.unwrap().len(), 1);
+        let during = carry.resolve(None, start + Duration::from_secs(19), window);
+        assert_eq!(during.unwrap()[0].id, "kept");
+        assert!(
+            carry
+                .resolve(None, start + Duration::from_secs(20), window)
+                .is_none()
+        );
+        assert!(
+            carry
+                .resolve(None, start + Duration::from_secs(21), window)
+                .is_none()
+        );
+        // An empty successful result is authoritative and clears cards immediately.
+        carry.resolve(Some(vec![card("kept", Status::Idle)]), start, window);
+        assert!(
+            carry
+                .resolve(Some(Vec::new()), start, window)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(carry.resolve(None, start, window).unwrap().is_empty());
     }
 
     #[test]
@@ -1486,11 +1688,13 @@ not json
         let at = "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let rates = vec![
             Rate {
+                provider: crate::model::RateProvider::Codex,
                 used_percent: 10.,
                 window_minutes: 300,
                 resets_at: None,
             },
             Rate {
+                provider: crate::model::RateProvider::Codex,
                 used_percent: 15.,
                 window_minutes: 10080,
                 resets_at: None,
@@ -1788,11 +1992,13 @@ not json
             rate_at: Some(now - chrono::Duration::hours(6)),
             rates: vec![
                 Rate {
+                    provider: crate::model::RateProvider::Codex,
                     used_percent: 8.,
                     window_minutes: 300,
                     resets_at: None,
                 },
                 Rate {
+                    provider: crate::model::RateProvider::Codex,
                     used_percent: 25.,
                     window_minutes: 10080,
                     resets_at: None,
@@ -1804,11 +2010,13 @@ not json
             rate_at: Some(now - chrono::Duration::minutes(10)),
             rates: vec![
                 Rate {
+                    provider: crate::model::RateProvider::Codex,
                     used_percent: 12.,
                     window_minutes: 300,
                     resets_at: None,
                 },
                 Rate {
+                    provider: crate::model::RateProvider::Codex,
                     used_percent: 80.,
                     window_minutes: 10080,
                     resets_at: Some(now.timestamp() - 1),

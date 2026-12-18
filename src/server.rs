@@ -2,7 +2,7 @@ use crate::{
     config::{self, Result},
     model::{
         Agent, Daily, MAX_AGENT_ID, MAX_AGENTS, MAX_LABEL, MAX_SHARED_TEXT, Provider,
-        RETENTION_DAYS, Rate, Snapshot, Status, recount_cutoff,
+        RETENTION_DAYS, Rate, RateProvider, Snapshot, Status, recount_cutoff,
     },
 };
 use chrono::{Datelike, Days, Utc};
@@ -180,7 +180,7 @@ impl State {
         demo: bool,
     ) -> View<'_> {
         let mut agents = Vec::new();
-        let mut rates: BTreeMap<u32, &Rate> = BTreeMap::new();
+        let mut rates: BTreeMap<(RateProvider, u32), &Rate> = BTreeMap::new();
         let unix = Utc::now().timestamp();
         for (label, machine) in &self.machines {
             if let Some((received, panes)) = &machine.discovery {
@@ -206,19 +206,31 @@ impl State {
                 .is_some_and(|received| now.duration_since(received) < expiry.stale)
             {
                 for rate in &machine.rates {
-                    if matches!(rate.window_minutes, 300 | 10080)
-                        && rate.used_percent.is_finite()
-                        && rate.used_percent >= 0.
-                        && rate.resets_at.is_none_or(|reset| reset > unix)
-                    {
-                        let entry = rates.entry(rate.window_minutes).or_insert(rate);
-                        if rate.used_percent > entry.used_percent {
+                    if rate.is_valid_at(unix) {
+                        let entry = rates
+                            .entry((rate.provider, rate.window_minutes))
+                            .or_insert(rate);
+                        if rate.used_percent > entry.used_percent
+                            || (rate.used_percent == entry.used_percent
+                                && rate.resets_at > entry.resets_at)
+                        {
                             *entry = rate;
                         }
                     }
                 }
             }
         }
+        agents.sort_unstable_by_key(|card| {
+            let priority = match card.status {
+                Status::Working => 0,
+                Status::Blocked => 1,
+                Status::Idle => 2,
+                Status::Done => 3,
+                Status::Unknown => 4,
+                Status::Stale => 5,
+            };
+            (priority, card.machine, card.name, card.id)
+        });
         View {
             demo,
             agents,
@@ -332,7 +344,17 @@ fn valid(snapshot: &Snapshot) -> bool {
             .machine
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        && snapshot.rates.len() <= 2
+        && snapshot.rates.len() <= 4
+        && [RateProvider::Claude, RateProvider::Codex]
+            .into_iter()
+            .all(|provider| {
+                snapshot
+                    .rates
+                    .iter()
+                    .filter(|rate| rate.provider == provider)
+                    .count()
+                    <= 2
+            })
         && snapshot
             .recount_days
             .is_none_or(|days| (1..=crate::model::MAX_RECOUNT_DAYS).contains(&days))
@@ -351,6 +373,7 @@ fn valid(snapshot: &Snapshot) -> bool {
                 && agents.iter().all(|agent| {
                     !agent.id.is_empty()
                         && ids.insert(&agent.id)
+                        && agent.origin != Provider::Other
                         && fits(&agent.id, MAX_AGENT_ID)
                         && fits(&agent.name, MAX_LABEL)
                         && [&agent.project, &agent.model]
@@ -651,24 +674,27 @@ fn demo_state() -> State {
     })
     .collect();
     let now = Instant::now();
+    let unix = Utc::now().timestamp();
     State {
         machines: BTreeMap::from([(
             "demo-node".into(),
             Machine {
                 discovery: Some((now, agents)),
                 received: Some(now),
-                rates: vec![
-                    Rate {
-                        used_percent: 62.,
-                        window_minutes: 300,
-                        resets_at: None,
-                    },
-                    Rate {
-                        used_percent: 47.,
-                        window_minutes: 10080,
-                        resets_at: None,
-                    },
-                ],
+                rates: [
+                    (RateProvider::Claude, 300, 38., 106 * 60),
+                    (RateProvider::Claude, 10080, 24., 4 * 86400),
+                    (RateProvider::Codex, 300, 62., 134 * 60),
+                    (RateProvider::Codex, 10080, 47., 3 * 86400),
+                ]
+                .into_iter()
+                .map(|(provider, window_minutes, used_percent, delay)| Rate {
+                    provider,
+                    window_minutes,
+                    used_percent,
+                    resets_at: Some(unix + delay),
+                })
+                .collect(),
             },
         )]),
         ledger: BTreeMap::from([("demo-node".into(), daily)]),
@@ -878,6 +904,7 @@ mod tests {
         assert!(valid(&snapshot));
         snapshot.rates = vec![
             Rate {
+                provider: RateProvider::Codex,
                 used_percent: 1.,
                 window_minutes: 300,
                 resets_at: None
@@ -974,7 +1001,7 @@ mod tests {
         for detail_key in ["prompt", "model", "output", "project", "doing"] {
             assert!(card.get(detail_key).is_none());
         }
-        assert_eq!(fresh.rates.len(), 2);
+        assert_eq!(fresh.rates.len(), 4);
         assert!(
             state
                 .view(now + expiry.stale, expiry, &[[None; 2]; 3], true)
@@ -1116,5 +1143,174 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 404 "));
         assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "Not found");
         assert!(!response.contains("untrusted"));
+    }
+    #[test]
+    fn rate_state_merges_by_provider_and_window_and_defaults_legacy_rates_to_codex() {
+        let mut state = State::default();
+        let instant = Instant::now();
+        let unix = Utc::now().timestamp();
+        let rate = |provider, used_percent, window_minutes, reset| Rate {
+            provider,
+            used_percent,
+            window_minutes,
+            resets_at: Some(reset),
+        };
+        let legacy: Rate = serde_json::from_value(serde_json::json!({
+            "used_percent": 61.0, "window_minutes": 300, "resets_at": unix + 60,
+        }))
+        .unwrap();
+        assert_eq!(legacy.provider, RateProvider::Codex);
+        state.machines.insert(
+            "first".into(),
+            Machine {
+                received: Some(instant),
+                rates: vec![
+                    legacy,
+                    rate(RateProvider::Claude, 40., 300, unix + 120),
+                    rate(RateProvider::Claude, 89., 10080, unix + 180),
+                    rate(RateProvider::Codex, 95., 10080, unix - 1),
+                ],
+                ..Machine::default()
+            },
+        );
+        state.machines.insert(
+            "second".into(),
+            Machine {
+                received: Some(instant),
+                rates: vec![
+                    rate(RateProvider::Claude, 50., 300, unix + 240),
+                    rate(RateProvider::Codex, 30., 300, unix + 360),
+                    rate(RateProvider::Codex, 32., 10080, unix + 480),
+                ],
+                ..Machine::default()
+            },
+        );
+        let view = state.view(
+            instant,
+            Expiry {
+                stale: Duration::from_secs(20),
+                drop: Duration::from_secs(120),
+            },
+            &[[None; 2]; 3],
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(view.rates).unwrap(),
+            serde_json::json!([
+                {"provider":"claude", "used_percent":50., "window_minutes":300, "resets_at":unix + 240},
+                {"provider":"claude", "used_percent":89., "window_minutes":10080, "resets_at":unix + 180},
+                {"provider":"codex", "used_percent":61., "window_minutes":300, "resets_at":unix + 60},
+                {"provider":"codex", "used_percent":32., "window_minutes":10080, "resets_at":unix + 480},
+            ])
+        );
+    }
+    #[test]
+    fn other_provider_contributes_only_to_overall_widget() {
+        let today = Utc::now().date_naive();
+        let state = State {
+            ledger: BTreeMap::from([(
+                "fixture".into(),
+                BTreeMap::from([
+                    (Provider::Claude, BTreeMap::from([(today, 5)])),
+                    (Provider::Codex, BTreeMap::from([(today, 6)])),
+                    (Provider::Other, BTreeMap::from([(today, 7)])),
+                ]),
+            )]),
+            ..State::default()
+        };
+        let widgets = state.widgets(today, &[[None; 2]; 3]);
+        assert_eq!(
+            widgets
+                .iter()
+                .map(|widget| (widget.label, widget.today))
+                .collect::<Vec<_>>(),
+            [
+                ("overall", Some(18)),
+                ("claude", Some(5)),
+                ("codex", Some(6))
+            ]
+        );
+    }
+    #[test]
+    fn state_orders_cards_by_effective_status_machine_name_and_id() {
+        let mut state = demo_state();
+        let now = state.machines["demo-node"].received.unwrap();
+        let sample = state.machines["demo-node"].discovery.as_ref().unwrap().1[0].clone();
+        for (machine, age, cards) in [
+            (
+                "a",
+                0,
+                vec![
+                    ("unknown", "A", Status::Unknown),
+                    ("later", "Z", Status::Working),
+                    ("second", "P", Status::Working),
+                    ("first", "P", Status::Working),
+                    ("done", "A", Status::Done),
+                ],
+            ),
+            (
+                "b",
+                0,
+                vec![
+                    ("idle", "A", Status::Idle),
+                    ("blocked", "A", Status::Blocked),
+                    ("working", "A", Status::Working),
+                ],
+            ),
+            ("0", 6, vec![("stale", "A", Status::Working)]),
+        ] {
+            let cards = cards
+                .into_iter()
+                .map(|(id, name, status)| Agent {
+                    id: id.into(),
+                    name: name.into(),
+                    status,
+                    ..sample.clone()
+                })
+                .collect();
+            state.machines.insert(
+                machine.into(),
+                Machine {
+                    discovery: Some((now - Duration::from_secs(age), cards)),
+                    ..Machine::default()
+                },
+            );
+        }
+        state.machines.remove("demo-node");
+        let expiry = Expiry {
+            stale: Duration::from_secs(5),
+            drop: Duration::from_secs(10),
+        };
+        let ordered = |state: &State| {
+            state
+                .view(now, expiry, &[[None; 2]; 3], false)
+                .agents
+                .into_iter()
+                .map(|card| card.id.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ordered(&state),
+            [
+                "first", "second", "later", "working", "blocked", "idle", "done", "unknown",
+                "stale"
+            ]
+        );
+        state
+            .machines
+            .get_mut("a")
+            .unwrap()
+            .discovery
+            .as_mut()
+            .unwrap()
+            .1
+            .reverse();
+        assert_eq!(
+            ordered(&state),
+            [
+                "first", "second", "later", "working", "blocked", "idle", "done", "unknown",
+                "stale"
+            ]
+        );
     }
 }

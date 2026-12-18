@@ -9,6 +9,7 @@ bot-deck ships one Rust executable. Run `collect` as the local agent user on eac
 | Collector | Runs independent adapters, matches discovered panes to local sessions, applies privacy settings, and sends an authenticated JSON snapshot. |
 | Herdr adapter | Discovers agent panes and their current statuses. |
 | Claude and Codex adapters | Read local JSONL records, compute session usage, and group token activity by UTC date. |
+| Claude status-line hook | Receives status-line JSON on stdin and caches only supported quota numbers and their observation timestamp. The collector reads this cache through the separate `claude-limits` adapter. |
 | Server | Authenticates writes, owns live state by machine alias, persists daily totals, and builds the browser’s read model. |
 | Browser | Polls every three seconds, renders cards and budgets, and keeps existing sprite elements when a snapshot changes. CSS applies state animations and reduced motion. |
 
@@ -23,16 +24,16 @@ bot-deck ships one Rust executable. Run `collect` as the local agent user on eac
 
 ## Snapshot schema
 
-The request object contains a machine alias, discovery, daily usage, and observed Codex rate windows.
+The request object contains a machine alias, discovery, daily usage, and observed Claude and Codex rate windows.
 
 | Field | Type and meaning |
 | --- | --- |
 | `machine` | 1–80 ASCII letters, digits, hyphens, or underscores. Selects the state and ledger partition. |
 | `agents` | Array of agent objects, or null when discovery was unavailable. An empty array immediately clears discovery. |
-| `daily` | Provider → UTC date (`YYYY-MM-DD`) → nonnegative integer token count. Live totals accept Claude and Codex contributions. |
+| `daily` | Provider → UTC date (`YYYY-MM-DD`) → nonnegative integer token count. Live totals accept Claude, Codex, and `other` contributions. The latter appears only in the overall widget. |
 | `full_recount` | Optional list of providers eligible for replacement when `recount_days` is present. Normal collector snapshots omit both fields. |
 | `recount_days` | Optional count of UTC dates, including today, for which listed providers may replace totals. Accepts 1–63. See the recount rules below. |
-| `rates` | Array of observations with numeric `used_percent`, integer `window_minutes`, and optional `resets_at` in Unix seconds. |
+| `rates` | Array of observations with `provider` (`claude` or `codex`), numeric `used_percent`, integer `window_minutes`, and optional `resets_at` in Unix seconds. Missing provider tags are treated as Codex on ingest. |
 
 An agent needs `id`, `name`, `origin`, and `status`. Maximum lengths are 128 characters for IDs, 120 for name/project/model, and 240 for doing/prompt. IDs must be nonempty and unique within the snapshot. Origin is `claude`, `codex`, or `openbot`. Status is `working`, `idle`, `done`, `blocked`, `unknown`, or `stale`; unrecognized status strings become `unknown`. The server normally derives `stale`. Optional strings are `project`, `doing`, `prompt`, and `model`. Optional token and turn counts are `context`, `window`, `output`, `cache_read`, and `turns`. Optional `cost` is a USD number. Optional agent fields may be null or omitted on input.
 
@@ -64,8 +65,8 @@ Full fictional snapshot:
     "codex": {"2026-01-15": 16500}
   },
   "rates": [
-    {"used_percent": 25.5, "window_minutes": 300, "resets_at": null},
-    {"used_percent": 11, "window_minutes": 10080, "resets_at": null}
+    {"provider": "codex", "used_percent": 25.5, "window_minutes": 300, "resets_at": null},
+    {"provider": "codex", "used_percent": 11, "window_minutes": 10080, "resets_at": null}
   ]
 }
 ```
@@ -103,8 +104,8 @@ This fictional response assumes the snapshot above was ingested on January 15 UT
     }
   ],
   "rates": [
-    {"used_percent": 25.5, "window_minutes": 300, "resets_at": null},
-    {"used_percent": 11, "window_minutes": 10080, "resets_at": null}
+    {"provider": "codex", "used_percent": 25.5, "window_minutes": 300, "resets_at": null},
+    {"provider": "codex", "used_percent": 11, "window_minutes": 10080, "resets_at": null}
   ]
 }
 ```
@@ -117,7 +118,7 @@ This fictional response assumes the snapshot above was ingested on January 15 UT
 | Stale | At or after 20 seconds and before 120 seconds | Server reports `stale` and the browser dims the card. |
 | Dropped | At or after 120 seconds | Server removes discovery. Daily totals remain in the ledger. |
 
-A successful discovery array replaces the previous one and resets its clock. A null array leaves the discovery clock alone, even if the POST updates daily usage and rates. Quota freshness follows the last accepted snapshot, independently from discovery. The collector drops observations without reset times after their reported window. The server ignores expired reset timestamps and reports the largest current observation for each supported window (300 or 10,080 minutes).
+A successful discovery array replaces the previous one and resets its clock. A null array leaves the discovery clock alone, even if the POST updates daily usage and rates. Quota freshness follows the last accepted snapshot, independently from discovery. Claude status-line observations expire after their window or at their reported reset, whichever comes first. Codex observations without a reset time expire after their reported window. The server ignores expired reset timestamps and keeps the largest valid percentage for each provider and supported window (300 or 10,080 minutes) across fresh machines. The browser updates relative reset labels on polling without replacing the widget when its data is unchanged.
 
 ## Persistence and idempotency
 
@@ -159,7 +160,7 @@ The default window covers today and the previous 13 UTC dates. The collector sen
 | UTC days | Machines in different time zones agree on day and month boundaries. Local midnight labels can differ from the deck’s UTC periods. |
 | JSON ledger | Easy to back up and inspect, with no separate database. Live discovery and quota data disappear on restart, and a shared directory supports one writer. |
 
-Ingest bodies are limited to 1 MiB. A snapshot can submit up to 200 agents, two rates, and 63 dates per provider. The server allows up to 32 aliases across live state and the nonempty retained ledger. The shared token is limited to 256 printable ASCII bytes without spaces. The server has no built-in viewer accounts, TLS termination, per-machine authentication, or per-transcript billing ledger. The proxy and private network are part of the deployment boundary.
+Ingest bodies are limited to 1 MiB. A snapshot can submit up to 200 agents, four rates (up to two per provider), and 63 dates per provider. The server allows up to 32 aliases across live state and the nonempty retained ledger. The shared token is limited to 256 printable ASCII bytes without spaces. The server has no built-in viewer accounts, TLS termination, per-machine authentication, or per-transcript billing ledger. The proxy and private network are part of the deployment boundary.
 
 ## Dependencies
 

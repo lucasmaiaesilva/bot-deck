@@ -49,6 +49,24 @@ The example contributes 4,200 daily tokens and 4,000 context tokens. Tokens out 
 
 **Join, failure, and privacy** · The collector matches `agent_session.value` to the Claude session ID. A missing match leaves the card without session metrics. Broken JSON lines, unusable usage records, and unknown types are skipped. An unavailable root affects only the Claude adapter. Session IDs and transcript content stay local by default. The selected prompt and AI title can leave the machine when their respective sharing flags are enabled.
 
+## Claude quota observations
+
+`bot-deck statusline` reads Claude Code’s status-line JSON from stdin. It uses `rate_limits.five_hour` and `rate_limits.seven_day` with `used_percentage` (0–100) and optional `resets_at` (Unix seconds). Claude Code may omit either window or the whole object. The hook also reads `model.display_name` and `context_window.used_percentage` for its terminal output. [Official Claude Code status-line documentation](https://code.claude.com/docs/en/statusline)
+
+When at least one supported window is present, the hook atomically replaces `BOT_DECK_STATE_DIR/claude-limits.json` with the following shape. On Unix the file is created with mode `0600`.
+
+```json
+{
+  "observed_at": 1768471200,
+  "rate_limits": {
+    "five_hour": {"used_percentage": 24.5, "resets_at": 1768474800},
+    "seven_day": {"used_percentage": 38, "resets_at": 1768730400}
+  }
+}
+```
+
+The cache contains no paths, model names, session identifiers, or transcript content. Missing or malformed input leaves the previous observation intact. An observation expires after its window duration or at its reset time, whichever comes first. The `claude-limits` adapter reads the cache independently of the Claude transcript parser and tags rates as `claude`. It skips missing or unreadable cache files. The hook must be running through an open Claude Code session rendering its status line for observations to refresh.
+
 ## Codex
 
 **Files** · `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, overridable with `BOT_DECK_CODEX_DIR`.
@@ -71,7 +89,7 @@ The example contributes 4,200 daily tokens and 4,000 context tokens. Tokens out 
 {"type":"event_msg","timestamp":"2026-01-15T08:32:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":16000,"cached_input_tokens":12000,"output_tokens":500,"total_tokens":16500},"last_token_usage":{"input_tokens":16000},"model_context_window":64000},"rate_limits":{"primary":{"used_percent":25.5,"window_minutes":300,"resets_at":null},"secondary":{"used_percent":11,"window_minutes":10080,"resets_at":null}}}}
 ```
 
-Daily usage comes from increases in the cumulative total, using input plus output if the total is absent. Cached input is already included in input. Repeated or decreasing totals add zero; a delta is attributed to the UTC date of the event reporting it. The card uses the last valid cumulative output and cache counts; in this example the context meter is 16,000 of 64,000, or 25%. Rates can be parsed independently of token usage. The collector sends the latest available rate observation set, and the server recognizes five-hour and weekly windows by their duration. If a reset time is missing, the observation expires after its reported window, measured from its event timestamp.
+Daily usage comes from increases in the cumulative total, using input plus output if the total is absent. Cached input is already included in input. Repeated or decreasing totals add zero; a delta is attributed to the UTC date of the event reporting it. The card uses the last valid cumulative output and cache counts; in this example the context meter is 16,000 of 64,000, or 25%. Rates can be parsed independently of token usage. The collector selects the latest valid observation per window and tags it as `codex`. The server recognizes five-hour and weekly windows by their duration. If a reset time is missing, the observation expires after its reported window, measured from its event timestamp.
 
 **Join, failure, and privacy** · A Herdr session ID takes priority. With no ID, the collector chooses the recent unclaimed rollout with the latest modification time in the same working directory. Rollouts must have been modified within `BOT_DECK_CODEX_MATCH_MAX_AGE_SECS` (62 days by default). For directory matches, the collector assigns the newest unclaimed rollout in deterministic pane-ID order. A pane already present at the first observation can match an older rollout. A pane first seen after a successful observation requires a recorded rollout start at or after the previous observation. The collector persists pane history across restarts. Every rollout can enrich at most one pane. A pane without a safe match retains its status and omits usage metrics. Malformed lines and unknown record types are skipped. Missing fields leave metrics unset or preserve an earlier valid observation. An unavailable root leaves the other adapters running. Working directories and session IDs stay local, while the last user-message text is opt-in.
 
@@ -81,9 +99,24 @@ The adapters refuse a symlinked source root and skip symlink files and directori
 
 Custom pane and agent names are opt-in. Home-directory and ancestor paths never supply the project basename or a fallback name. With `HOME` unset, structured project labels are omitted and names stay neutral. The collector truncates opt-in prompts and titles to 240 characters, converts whitespace to spaces, and removes remaining control characters. Opt-in text can still contain paths or secrets supplied by its source.
 
-## OpenBot stub
+## OpenBot
 
-OpenBot is a supported origin for demo cards and API agent objects. There is currently no adapter, enable switch, or assumed external API. Herdr discovery skips OpenBot entries. Add support once the upstream format and authentication requirements are known.
+OpenBot is a desktop app with a local SQLite database. The adapter uses an internal, undocumented format whose schema was inspected on one install on **2026-12-18**. OpenBot updates can change the tables or fields. The default macOS file is `~/Library/Application Support/OpenBot/openbot.db`. Set `BOT_DECK_OPENBOT_DB` to use a different path. An absent database leaves the source inactive without a warning.
+
+The collector invokes the `sqlite3` executable from `BOT_DECK_SQLITE_BIN` without a shell. It uses `-readonly` and a `file:` URI with `mode=ro`, reads `-json` output, ignores the SQLite initialization file, and bounds the read to four seconds and 4 MiB of output. It never copies the database, requests a write or exclusive lock, or modifies the database. SQLite itself may take ordinary shared read locks to read a consistent WAL snapshot. A missing binary, incompatible schema, or failed query affects only the OpenBot adapter: it logs a source warning, retries after 5 seconds, and doubles the wait after each failure up to 5 minutes. A success resets the wait. While the database file and its `-wal` file keep the same size and modification time, the collector skips the query and re-applies the last result with the current time. If this source or Herdr fails in a cycle, the collector keeps that source’s last cards in the snapshot for at most `BOT_DECK_STALE_SECS` seconds instead of sending only the other source’s cards. The combined card list is capped at 200 agents, keeping working and blocked cards first, with one warning when truncation starts.
+
+| Table | Fields used |
+| --- | --- |
+| `projection_agents` | `agent_id`, `model`, and selected `agent_json` keys. The query extracts `workspacePath` for the local basename filter, `name` only with name sharing, and `title` only with title sharing. |
+| `projection_provider_sessions` | `id` and `external_session_id`, used locally for deduplication. |
+| `agent_usage_records` | `agent_id`, `record_id`, `session_id`, `provider`, `occurred_at`, `estimated_cost_usd`, and the `uncachedInput`, `cachedInput`, `cacheCreation`, and `output` keys in `tokens_json`. |
+| `agent_usage_activity` | `agent_id`, `kind`, and `occurred_at`, aggregated to count turns and determine the newest activity. |
+
+The query projects metadata and compact aggregates in a single read. It never queries wait records, memories, or messages, and it does not extract descriptions or previews from agent metadata. It publishes namespaced OpenBot cards independently of Herdr, even when both describe the same underlying session. The project label uses the same basename, home-directory, and ancestor filters as Herdr. The status is a heuristic. An agent with activity younger than `BOT_DECK_OPENBOT_ACTIVE_SECS` (90 seconds by default) is working, and other agents are idle. There is no reliable signal that an agent is waiting for a human.
+
+Output and cache-read values are sums, turns counts activity of kind `turn`, and cost sums OpenBot’s own estimates. Context is the sum of uncached input, cached input, and cache creation in the newest usage record. The Claude context window applies when that record’s provider is Claude. The optional price table does not price OpenBot records a second time.
+
+Daily usage sums the four token buckets on the record’s UTC day after deduplicating by `record_id`. Claude records go to the Claude provider and other OpenBot providers go to `other`, which contributes only to overall. If the record’s local session ID or the linked external session ID matches a Claude transcript session or a Codex rollout session ID read on this machine in the same collection cycle, that record is excluded from daily accounting. Other providers (for example OpenCode) have no local reader, so OpenBot usage for them is counted once, under `other`; if you also run another tool that reports the same sessions separately, the overall widget can double count them. Both agent cards and their per-card metrics remain visible.
 
 ## Writing a new source
 
