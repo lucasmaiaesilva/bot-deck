@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bot-deck</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="page-header">
+    <h1>agents</h1>
+    <p id="summary"><strong></strong><span id="waiting"></span><span id="total">Connecting…</span></p>
+    <p id="connection" role="status"></p>
+  </header>
+  <div class="layout">
+    <div class="overview">
+      <main id="cards" aria-label="Agents"></main>
+      <p id="empty" hidden>No agents reporting.</p>
+      <section aria-labelledby="tokens-title">
+        <div class="section-header">
+          <h2 id="tokens-title">tokens spent</h2>
+          <span>by provider · today and this month</span>
+        </div>
+        <div id="widgets"></div>
+      </section>
+    </div>
+    <aside id="detail" aria-label="Agent detail" hidden>
+      <button id="back" type="button">‹ Back</button>
+      <div class="stage"><div class="stage-sprite"></div><div class="floor"></div></div>
+      <span class="badge"></span>
+      <div class="identity"><h2></h2><div class="metadata"><strong></strong><span></span></div></div>
+      <div class="detail-data"></div>
+    </aside>
+  </div>
+  <template id="sprite">
+    <span class="sprite" aria-hidden="true">
+      <svg viewBox="0 0 11 9" width="66" height="54" shape-rendering="crispEdges">
+        <rect class="antenna" x="4" y="0" width="3" height="1"/>
+        <rect x="5" y="1" width="1" height="1"/>
+        <rect x="2" y="2" width="7" height="6"/>
+        <rect x="1" y="3" width="9" height="4"/>
+        <g class="eyes"><rect x="3" y="4" width="2" height="2"/><rect x="6" y="4" width="2" height="2"/></g>
+        <g class="sleep"><rect x="3" y="5" width="2" height="1"/><rect x="6" y="5" width="2" height="1"/></g>
+        <rect x="2" y="8" width="2" height="1"/>
+        <rect x="7" y="8" width="2" height="1"/>
+      </svg>
+      <span class="zzz">z<span class="z2">z</span><span class="z3">z</span></span>
+    </span>
+  </template>
+  <template id="card">
+    <button class="card" type="button">
+      <span class="scan" aria-hidden="true"></span>
+      <span class="card-top"><span class="card-sprite"></span><span class="tag" aria-hidden="true"></span></span>
+      <span class="card-identity"><strong class="name"></strong><span class="metadata"><strong class="origin"></strong><span class="machine"></span></span></span>
+      <span class="status"></span>
+      <progress class="context" aria-label="Context used" max="100"></progress>
+    </button>
+  </template>
+</body>
+</html>

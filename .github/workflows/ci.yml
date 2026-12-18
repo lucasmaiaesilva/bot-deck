@@ -1,0 +1,31 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95 --profile minimal --component clippy --component rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-1.95-${{ hashFiles('Cargo.lock') }}
+      - run: cargo +1.95 fmt --check
+      - run: cargo +1.95 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.95 test --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test tests/ui.test.mjs
+      - run: docker build -t bot-deck:ci .

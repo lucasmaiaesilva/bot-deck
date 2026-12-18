@@ -1,0 +1,18 @@
+services:
+  bot-deck:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      BOT_DECK_INGEST_TOKEN: "${BOT_DECK_INGEST_TOKEN:?Set BOT_DECK_INGEST_TOKEN}"
+      BOT_DECK_STALE_SECS: "${BOT_DECK_STALE_SECS:-20}"
+      BOT_DECK_DROP_SECS: "${BOT_DECK_DROP_SECS:-120}"
+      BOT_DECK_OVERALL_DAILY_BUDGET: "${BOT_DECK_OVERALL_DAILY_BUDGET:-0}"
+      BOT_DECK_OVERALL_MONTHLY_BUDGET: "${BOT_DECK_OVERALL_MONTHLY_BUDGET:-0}"
+      BOT_DECK_CLAUDE_DAILY_BUDGET: "${BOT_DECK_CLAUDE_DAILY_BUDGET:-0}"
+      BOT_DECK_CLAUDE_MONTHLY_BUDGET: "${BOT_DECK_CLAUDE_MONTHLY_BUDGET:-0}"
+    volumes:
+      - daily:/data
+volumes:
+  daily:
