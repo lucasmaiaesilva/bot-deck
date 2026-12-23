@@ -10,7 +10,7 @@ bot-deck ships one Rust executable. Run `collect` as the local agent user on eac
 | Herdr adapter | Discovers agent panes and their current statuses. |
 | Claude and Codex adapters | Read local JSONL records, compute session usage, and group token activity by UTC date. |
 | Claude status-line hook | Receives status-line JSON on stdin and caches only supported quota numbers and their observation timestamp. The collector reads this cache through the separate `claude-limits` adapter. |
-| Server | Authenticates writes, owns live state by machine alias, persists daily totals, and builds the browser’s read model. |
+| Server | Authenticates ingestion, owns live state by machine alias, persists daily totals and robot looks, and serves the dashboard. |
 | Browser | Polls every three seconds, renders cards and budgets, and keeps existing sprite elements when a snapshot changes. CSS applies state animations and reduced motion. |
 
 ## Data flow
@@ -18,7 +18,7 @@ bot-deck ships one Rust executable. Run `collect` as the local agent user on eac
 1. Each enabled adapter reads its source. If Herdr fails, discovery is null and the log adapters can still contribute totals.
 2. The collector joins by session ID when available. For Codex panes without an ID, it can use one unclaimed, recent rollout from the same working directory. It sends the project basename when eligible and a pane identifier computed with stable FNV-1a. Home paths and their ancestors omit the basename. Paths used for matching stay local.
 3. The collector posts one snapshot with the shared bearer token. In dry-run mode it prints that JSON locally.
-4. The server validates the request and merges per-machine daily totals. If totals change, it applies the live update and attempts to persist the ledger.
+4. The server validates the request and merges per-machine daily totals. It updates live state, assigns robot looks, and attempts to persist changes.
 5. The server ages discovery using monotonic time. A browser request reads compact cards, aggregates, and eligible rate windows. The browser requests full details for the selected card separately.
 6. The browser uses text nodes for received labels and updates details and usage figures without replacing live sprites on each poll.
 
@@ -73,7 +73,7 @@ Full fictional snapshot:
 
 ## State response schema
 
-`GET /api/state` returns `demo` (boolean), `agents` (compact cards), `widgets`, and `rates`. Each card contains `id`, `machine`, `name`, `origin`, and `status`. `context` and `window` are included when available. Request `GET /api/agent?machine=dev-node&id=pane-example` for the full agent object with its machine alias and current status. The widget labels are `overall`, `claude`, and `codex`. Each widget has nullable token counts in `today` and `month`, a seven-element `week` array ending today, and nullable `daily_budget` and `monthly_budget`. Null means a measurement or budget is unavailable. An explicit zero token count is a measurement. Rates use the snapshot observation shape.
+`GET /api/state` returns `demo` (boolean), `agents` (compact cards), `widgets`, and `rates`. Each card contains `id`, `machine`, `name`, `origin`, `status`, `look`, and `act`. `context` and `window` are included when available. Request `GET /api/agent?machine=dev-node&id=pane-example` for the full agent object with its machine alias, current status, look, and act. Use `POST /api/look?machine=dev-node&id=pane-example` with `X-Bot-Deck: 1` to redraw it. The widget labels are `overall`, `claude`, and `codex`. Each widget has nullable token counts in `today` and `month`, a seven-element `week` array ending today, and nullable `daily_budget` and `monthly_budget`. Null means a measurement or budget is unavailable. An explicit zero token count is a measurement. Rates use the snapshot observation shape.
 
 This fictional response assumes the snapshot above was ingested on January 15 UTC, the machine is fresh, and the overall daily budget is set to 100,000 tokens.
 
@@ -83,7 +83,8 @@ This fictional response assumes the snapshot above was ingested on January 15 UT
   "agents": [
     {
       "id": "pane-example", "machine": "dev-node", "name": "Fern",
-      "origin": "codex", "status": "blocked", "context": 16000, "window": 64000
+      "origin": "codex", "status": "blocked", "context": 16000, "window": 64000,
+      "look": 1840, "act": "wait"
     }
   ],
   "widgets": [
@@ -138,6 +139,14 @@ A successful discovery array replaces the previous one and resets its clock. A n
 - Ordinary snapshots merge by maximum for every machine, provider, and UTC date. This preserves existing totals as old transcripts are removed. A recount replaces a stored value only if the provider is listed in `full_recount`, the date is supplied and within the explicit `recount_days` window, and the count is positive. Other entries merge by maximum. A legacy `full_recount` marker without a window also merges by maximum. Retrying the same snapshot is idempotent. Reports are applied in arrival order, so run only one collector per alias.
 - The ledger keeps UTC today and the previous 62 days, with pruning on ingestion and startup. Empty provider and machine entries are removed. Today and this month are derived at read time, so midnight does not wait for the next report to change the display period.
 - The server writes a sibling temporary file, flushes and syncs it, and renames it over the old ledger. A failed write keeps the new live state and totals in memory, returns 204, logs once per failure streak, and retries on a later accepted ingest. A restart before a successful write loses any pending totals. Run a single writer per data directory.
+
+### Robot look storage
+
+`BOT_DECK_DATA_DIR/looks.json` stores pairs of a key and a value object. The key is `[machine_alias, agent_id]`, using the collector’s stable hash of the Herdr workspace and pane or the OpenBot agent ID. The value has `look`, `roll`, and the last `seen` UTC day. A display name seeds each draw in memory. Renames and restarts preserve the look when the machine alias and agent ID stay the same. A previous look replaced by a redraw is reserved with a null key.
+
+The server starts with 64 seeded candidates and scores available looks against visible robots. If those attempts produce no zero-cost candidate, it searches every free combination for the lowest score. Hidden and previously redrawn looks remain reserved. At the 7,680-entry limit, a draw reuses the oldest hidden look, including earlier looks retired by redraws. Current visible looks stay reserved, including the selected robot’s current look during a redraw.
+
+Both data files use the same atomic write routine. At load, the server discards out-of-range looks and keeps the first entry for each look. It starts with an empty look store if the file is unreadable or invalid. A failed write leaves the new look active in memory and is retried on a later ingest or redraw. Demo mode uses memory only. Activity history is also memory-only and is discarded when agents disappear. See the [act timing](design/DESIGN.md#states-and-acts).
 
 ### Correcting existing Claude totals
 

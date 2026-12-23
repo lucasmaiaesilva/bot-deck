@@ -4,9 +4,12 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const cards = $("#cards");
 const detail = $("#detail");
 const connection = $("#connection");
+const random = $("#random");
+const lookError = $("#look-error");
 const mobile = matchMedia("(max-width:760px)");
 const nodes = new Map();
-const palette = ["#F2C14E", "#6BCB77", "#2EC4B6", "#4D96FF", "#B983FF", "#FF8FAB", "#FFD23F"];
+const sprites = new WeakMap();
+const svgNamespace = "http://www.w3.org/2000/svg";
 const states = { working: "working", blocked: "waiting for you", idle: "idle", done: "done", stale: "stale", unknown: "unknown" };
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const weeklyReset = new Intl.DateTimeFormat("en", {
@@ -22,6 +25,7 @@ let lastState;
 let detailSignature;
 let lastDetail;
 let detailRequest = 0;
+let lookRevision = 0;
 let widgetSignature;
 let resetLabels = [];
 
@@ -36,14 +40,42 @@ function write(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
-function sprite(container) {
-  container.append($("#sprite").content.cloneNode(true));
+function svgElement(tag, attributes) {
+  const node = document.createElementNS(svgNamespace, tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  return node;
 }
 
-function antenna(container, key) {
-  let hash = 0;
-  for (const character of key) hash = (Math.imul(hash, 31) + character.codePointAt(0)) >>> 0;
-  $(".antenna", container).setAttribute("fill", palette[hash % palette.length]);
+function layer(className, cells) {
+  const group = svgElement("g", { class: className });
+  for (const { x, y, w, h, c } of cells) {
+    group.append(svgElement("rect", { x, y, width: w, height: h, fill: c }));
+  }
+  return group;
+}
+
+function sprite(container, agent) {
+  const { look = 0, act = "rest" } = agent;
+  const low = percent(agent.context, agent.window) >= 85;
+  const signature = JSON.stringify([look, act, low]);
+  if (sprites.get(container) === signature) return;
+  const { base, eyes, one, two, marks, charge } = Bots.draw(look, act, low);
+  const wrapper = element("span", "sprite");
+  wrapper.dataset.act = act;
+  wrapper.setAttribute("aria-hidden", "true");
+  const svg = svgElement("svg", { viewBox: "0 0 11 9", width: 66, height: 54,
+    overflow: "visible", "shape-rendering": "crispEdges" });
+  const robot = layer("robot", base);
+  robot.append(layer("eyes", eyes));
+  svg.append(robot, layer("one", one), layer("two", two), layer("marks", marks), layer("charge", charge));
+  wrapper.append(svg);
+  if (act === "sleep") {
+    const zzz = element("span", "zzz", "z");
+    zzz.append(element("span", "z2", "z"), element("span", "z3", "z"));
+    wrapper.append(zzz);
+  }
+  container.replaceChildren(wrapper);
+  sprites.set(container, signature);
 }
 
 function bar(node, value, label) {
@@ -57,12 +89,12 @@ function showDetail(agent) {
   detail.hidden = !agent;
   document.body.classList.toggle("detail-open", Boolean(agent && opened));
   if (!agent) return;
-  const key = identity(agent);
   const signature = JSON.stringify(agent);
   if (detailSignature === signature) return;
   detailSignature = signature;
   detail.dataset.state = agent.status;
-  antenna(detail, key);
+  sprite($(".stage-sprite", detail), agent);
+  random.setAttribute("aria-label", "Draw another look for " + agent.name);
   write($(".badge", detail), states[agent.status]);
   write($("h2", detail), agent.name);
   const origin = $(".identity strong", detail);
@@ -132,9 +164,8 @@ function updateCards(agents) {
     const existing = Boolean(node);
     if (!node) {
       node = $("#card").content.firstElementChild.cloneNode(true);
-      sprite($(".card-sprite", node));
-      antenna(node, key);
       node.addEventListener("click", () => {
+        if (selected !== key) showLookError("");
         selected = key;
         opened = mobile.matches;
         render(lastState);
@@ -148,6 +179,7 @@ function updateCards(agents) {
     else if (existing && canMove) cards.moveBefore(node, next);
     else cards.insertBefore(node, next);
     if (node.dataset.state !== agent.status) node.dataset.state = agent.status;
+    sprite($(".card-sprite", node), agent);
     node.classList.toggle("selected", key === selected);
     node.setAttribute("aria-pressed", String(key === selected && (!mobile.matches || opened)));
     write($(".tag", node), agent.status === "working" ? ">_" : agent.status === "blocked" ? "!" : "");
@@ -318,7 +350,46 @@ async function refreshDetail() {
   }
 }
 
-sprite($(".stage-sprite"));
+function showLookError(message) {
+  write(lookError, message);
+  lookError.hidden = !message;
+  if (message) {
+    write(connection, message);
+    connection.dataset.error = "";
+  } else {
+    if (connection.hasAttribute("data-error")) write(connection, "");
+    connection.removeAttribute("data-error");
+  }
+}
+
+async function redraw() {
+  const key = selected;
+  const card = lastState?.agents.find(agent => identity(agent) === key);
+  if (!card || random.disabled) return;
+  random.disabled = true;
+  showLookError("");
+  const query = new URLSearchParams({ machine: card.machine, id: card.id });
+  try {
+    const response = await fetch("api/look?" + query, {
+      method: "POST", headers: { "X-Bot-Deck": "1" }, signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error("Look unavailable");
+    const { look } = await response.json();
+    lookRevision++;
+    const current = lastState.agents.find(agent => identity(agent) === key);
+    if (current) {
+      current.look = look;
+      sprite($(".card-sprite", nodes.get(key)), current);
+      if (selected === key) renderDetail();
+    }
+  } catch {
+    if (selected === key && (!mobile.matches || opened)) showLookError("could not draw another look");
+  } finally {
+    random.disabled = false;
+  }
+}
+
+random.addEventListener("click", redraw);
 $("#back").addEventListener("click", () => {
   opened = false;
   render(lastState);
@@ -333,15 +404,19 @@ mobile.addEventListener("change", () => {
 });
 
 async function poll() {
+  const revision = lookRevision;
   try {
     const response = await fetch("api/state", { cache: "no-store", signal: AbortSignal.timeout(8000) });
     if (!response.ok) throw new Error("State unavailable");
-    lastState = await response.json();
+    const state = await response.json();
+    if (revision !== lookRevision) return;
+    lastState = state;
     render(lastState);
     void refreshDetail();
     const machines = new Set(lastState.agents.map(agent => agent.machine));
     const connectionMessage = lastState.demo ? "demo · demo-node"
       : machines.size === 1 ? [...machines][0] : machines.size ? machines.size + " machines" : "";
+    if (connection.hasAttribute("data-error")) showLookError("");
     write(connection, connectionMessage);
     connection.removeAttribute("data-offline");
   } catch {

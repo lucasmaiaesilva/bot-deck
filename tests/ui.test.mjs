@@ -3,12 +3,18 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createContext, runInContext } from "node:vm";
 
+const bots = readFileSync(new URL("../ui/bots.js", import.meta.url), "utf8");
 const app = readFileSync(new URL("../ui/app.js", import.meta.url), "utf8");
+
+const noop = () => {};
 
 class Element {
   children = [];
   dataset = {};
   textContent = "";
+  selectors = new Map();
+  listeners = new Map();
+  classList = { toggle: noop };
 
   constructor(tag) {
     this.tag = tag;
@@ -26,7 +32,22 @@ class Element {
     this[name] = value;
   }
 
-  addEventListener() {}
+  hasAttribute(name) {
+    return Object.hasOwn(this, name);
+  }
+
+  removeAttribute(name) {
+    delete this[name];
+  }
+
+  querySelector(selector) {
+    if (!this.selectors.has(selector)) this.selectors.set(selector, new Element("div"));
+    return this.selectors.get(selector);
+  }
+
+  addEventListener(name, listener) {
+    this.listeners.set(name, listener);
+  }
 
   set innerHTML(_value) {
     assert.fail("Snapshot text must be inserted as text nodes");
@@ -34,16 +55,16 @@ class Element {
 }
 
 function loadApp({ mobile = false } = {}) {
-  const widgets = new Element("section");
-  const sprite = { content: { cloneNode: () => new Element("fragment") } };
+  const body = new Element("body");
   const document = {
+    body,
     createElement: tag => new Element(tag),
-    createTextNode: text => ({ textContent: text }),
-    querySelector: selector => {
-      if (selector === "#widgets") return widgets;
-      if (selector === "#sprite") return sprite;
-      return new Element("div");
+    createElementNS: (namespace, tag) => {
+      assert.equal(namespace, "http://www.w3.org/2000/svg");
+      return new Element(tag);
     },
+    createTextNode: text => ({ textContent: text }),
+    querySelector: selector => body.querySelector(selector),
   };
   const context = createContext({
     document,
@@ -51,9 +72,11 @@ function loadApp({ mobile = false } = {}) {
     URLSearchParams,
     AbortSignal,
     fetch: () => new Promise(() => {}),
+    setTimeout() {},
   });
+  runInContext(bots, context);
   runInContext(app, context);
-  return { context, widgets };
+  return { context, document, widgets: document.querySelector("#widgets") };
 }
 
 test("received text is assigned literally through both renderer text helpers", () => {
@@ -99,6 +122,18 @@ test("card accessibility label combines name, origin, machine, status, and conte
   const stylesheet = readFileSync(new URL("../ui/app.css", import.meta.url), "utf8");
   assert.doesNotMatch(stylesheet, /#waiting[^{}]*\{[^}]*display\s*:\s*none/);
   assert.doesNotMatch(stylesheet, /\[data-state="(?:stale|unknown)"\]\s*\{[^}]*opacity/);
+});
+
+test("card styles preserve the layout, status tags, hazard stripes and origin colors", () => {
+  const stylesheet = readFileSync(new URL("../ui/app.css", import.meta.url), "utf8");
+  assert.match(stylesheet, /\.card-top\s*\{[^}]*display:flex[^}]*justify-content:space-between/);
+  assert.match(stylesheet, /\.tag\s*\{[^}]*font-size:13px/);
+  assert.match(stylesheet, /\[data-state="blocked"\] \.tag\s*\{[^}]*background:var\(--accent\)/);
+  assert.match(stylesheet, /\.scan\s*\{[^}]*repeating-linear-gradient/);
+  assert.match(stylesheet, /\[data-state="blocked"\] \.scan\s*\{[^}]*display:block/);
+  for (const [origin, color] of [["openbot", "#6bcb77"], ["claude", "#e8b48a"], ["codex", "#2ec4b6"]]) {
+    assert.ok(stylesheet.includes(`[data-origin="${origin}"] { color:${color} }`));
+  }
 });
 
 test("week gaps are explicitly labeled and measured zero still uses a progress element", () => {
@@ -276,4 +311,122 @@ test("without moveBefore, cards are reordered in the DOM only when their positio
   runInContext("updateCards(agents)", context);
   assert.equal(inserts, 1);
   assert.ok([a, b, c].every(card => card.style.order === undefined));
+});
+
+function robotDashboard() {
+  const { context, document } = loadApp();
+  const agent = { machine: "dev-node", id: "a", name: "Alpha", origin: "codex",
+    status: "idle", act: "sleep", look: 123, context: 84, window: 100 };
+  const other = { ...agent, id: "b", name: "Beta", look: 456 };
+  const card = new Element("button");
+  const otherCard = new Element("button");
+  const grid = document.querySelector("#cards");
+  grid.children = [card, otherCard];
+  Object.defineProperty(grid, "firstElementChild", { get: () => grid.children[0] });
+  card.nextElementSibling = otherCard;
+  const stage = document.querySelector("#detail").querySelector(".stage-sprite");
+  Object.assign(context, { agent, other, card, otherCard });
+  runInContext(`lastState = { agents: [agent, other], widgets: [], rates: [] };
+    selected = identity(agent);
+    nodes.set(selected, card);
+    nodes.set(identity(other), otherCard);
+    render(lastState);`, context);
+  return { context, document, card: card.querySelector(".card-sprite"), stage, agent, other };
+}
+
+function drawing(element) {
+  return element.children[0].children[0];
+}
+
+test("the same look and act draw the same card and stage and reuse their SVGs", () => {
+  const { context, card, stage, agent } = robotDashboard();
+  const original = drawing(card);
+  const detail = drawing(stage);
+  assert.deepEqual(original, detail);
+  assert.equal(original.viewBox, "0 0 11 9");
+  assert.deepEqual(original.children.map(group => group.class), ["robot", "one", "two", "marks", "charge"]);
+  agent.context = 83;
+  runInContext("render(lastState)", context);
+  assert.equal(drawing(card), original);
+  assert.equal(drawing(stage), detail);
+});
+
+test("the low battery appears at 85 percent even while asleep", () => {
+  const { context, card, stage, agent } = robotDashboard();
+  const original = drawing(card);
+  assert.equal(original.children[4].children.length, 0);
+  agent.context = 85;
+  runInContext("render(lastState)", context);
+  assert.notEqual(drawing(card), original);
+  assert.equal(drawing(card).children[4].children.length, 1);
+  assert.deepEqual(drawing(card), drawing(stage));
+  assert.equal(card.children[0].children[1].className, "zzz");
+});
+
+test("random posts with the required header and redraws both views despite an older poll", async () => {
+  const { context, document, card, stage } = robotDashboard();
+  const random = document.querySelector("#random");
+  const pending = [];
+  context.fetch = (url, options) => new Promise(resolve => pending.push({ url, options, resolve }));
+  const oldState = runInContext("JSON.parse(JSON.stringify(lastState))", context);
+  const oldPoll = runInContext("poll()", context);
+  const oldDrawing = drawing(card);
+  const redraw = random.listeners.get("click")();
+  assert.equal(random.disabled, true);
+  assert.equal(random["aria-label"], "Draw another look for Alpha");
+  assert.equal(pending[1].url, "api/look?machine=dev-node&id=a");
+  assert.equal(pending[1].options.method, "POST");
+  assert.equal(pending[1].options.headers["X-Bot-Deck"], "1");
+  pending[1].resolve({ ok: true, json: async () => ({ look: 4000 }) });
+  await redraw;
+  assert.equal(random.disabled, false);
+  assert.notDeepEqual(drawing(card), oldDrawing);
+  assert.deepEqual(drawing(card), drawing(stage));
+  const newDrawing = drawing(card);
+  pending[0].resolve({ ok: true, json: async () => oldState });
+  await oldPoll;
+  assert.equal(drawing(card), newDrawing);
+});
+
+test("failed redraws keep the robot and report an error", async () => {
+  const { context, document, card, stage } = robotDashboard();
+  const tile = drawing(card);
+  const detail = drawing(stage);
+  context.fetch = async () => ({ ok: false });
+  const random = document.querySelector("#random");
+  await random.listeners.get("click")();
+  assert.equal(drawing(card), tile);
+  assert.equal(drawing(stage), detail);
+  assert.equal(random.disabled, false);
+  assert.equal(document.querySelector("#connection").textContent, "could not draw another look");
+});
+
+test("a late redraw updates its card without replacing the selected robot", async () => {
+  const { context, document, card, stage } = robotDashboard();
+  let resolve;
+  context.fetch = () => new Promise(done => { resolve = done; });
+  const original = drawing(card);
+  const redraw = document.querySelector("#random").listeners.get("click")();
+  runInContext("selected = identity(other); render(lastState)", context);
+  const selected = drawing(stage);
+  resolve({ ok: true, json: async () => ({ look: 4000 }) });
+  await redraw;
+  assert.notEqual(drawing(card), original);
+  assert.equal(drawing(stage), selected);
+});
+
+test("all 7680 robot looks draw within bounds with valid colors", () => {
+  const { context } = loadApp();
+  const { COUNT, draw } = runInContext("Bots", context);
+  assert.equal(COUNT, 7680);
+  for (let look = 0; look < COUNT; look++) {
+    for (const act of ["type", "think", "wait", "cheer", "sleep", "error", "rest"]) {
+      const { base, eyes, one, two, marks, charge } = draw(look, act, true);
+      for (const { x, y, w, h, c } of [...base, ...eyes, ...one, ...two, ...marks, ...charge]) {
+        assert.ok([x, y, w, h].every(Number.isInteger));
+        assert.ok(w > 0 && h > 0 && x >= -2 && x + w <= 16 && y >= -3 && y + h <= 10);
+        assert.match(c, /^#[\da-f]{6}$/i);
+      }
+    }
+  }
 });

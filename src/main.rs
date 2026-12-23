@@ -1,5 +1,6 @@
 mod collector;
 mod config;
+mod looks;
 mod model;
 mod server;
 mod statusline;
@@ -7,7 +8,7 @@ mod statusline;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about = "A read-only deck for coding agents")]
+#[command(version, about = "A dashboard for coding agents")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

@@ -70,7 +70,7 @@ When several agents share your attention, a glance should tell you which one nee
 
 ## How it works
 
-A collector runs on each agent machine and asks Herdr, a terminal workspace for running and monitoring coding agents, which panes are active. It joins those panes to local Claude Code and Codex session logs, then sends one snapshot to the server. The server keeps the latest live state per machine in memory and saves daily usage totals to disk. Your browser polls the server for compact cards, totals, and quota bars, and fetches full details for the selected card. If a collector stops reporting, its cards dim and then disappear. [Herdr](https://herdr.dev)
+A collector runs on each agent machine and asks Herdr, a terminal workspace for running and monitoring coding agents, which panes are active. It joins those panes to local Claude Code and Codex session logs, then sends one snapshot to the server. The server keeps the latest live state per machine in memory and saves daily usage totals and robot looks to disk. Your browser polls the server for compact cards, totals, and quota bars, and fetches full details for the selected card. If a collector stops reporting, its cards dim and then disappear. [Herdr](https://herdr.dev)
 
 ```mermaid
 flowchart LR
@@ -81,7 +81,7 @@ flowchart LR
     O[OpenBot SQLite projections] --> C
     C -->|Bearer-authenticated snapshot| S[bot-deck serve]
     S --> M[Live machine state in memory]
-    S --> D[Daily token totals on disk]
+    S --> D[Daily token totals and robot looks on disk]
     B[Browser] -->|Polls state| S
 ```
 
@@ -121,7 +121,7 @@ Set environment variables directly or load `.env` from your shell. The binary do
 | --- | --- | --- | --- |
 | `BOT_DECK_INGEST_TOKEN` | Both | Required for live HTTP | Shared bearer token, up to 256 printable ASCII bytes without spaces. |
 | `BOT_DECK_BIND` | Serve | `127.0.0.1:8787` | Listen address. The container binds all its interfaces on port 8787. |
-| `BOT_DECK_DATA_DIR` | Serve | `./data` | Directory containing `daily.json`. The container uses `/data`. |
+| `BOT_DECK_DATA_DIR` | Serve | `./data` | Directory containing `daily.json` and `looks.json`. The container uses `/data`. |
 | `BOT_DECK_STALE_SECS` | Serve, Collect | `20` | Seconds without a successful discovery snapshot before agents look stale. The collector also keeps a failed discovery source’s last cards this long. |
 | `BOT_DECK_DROP_SECS` | Serve | `120` | Seconds without discovery before agents disappear. Must exceed the stale threshold. |
 | `BOT_DECK_OVERALL_DAILY_BUDGET` | Serve | Unset | Overall daily token budget. |
@@ -174,11 +174,13 @@ Cards sort by working, blocked, idle, done, unknown, then stale, with ties order
 
 | State | What you see |
 | --- | --- |
-| Working | Orange card border, hopping sprite, blinking eyes and `>_` tag. |
-| Blocked | Scrolling hazard stripes and a shaking sprite with a `!` tag. The agent is waiting for you. |
-| Idle or done | Sleeping sprite with cycling z's. |
+| Working | Orange card border and `>_` tag. Robots type and hop during recent activity, then think. |
+| Blocked | Scrolling hazard stripes and a shaking sprite with blinking eyes and a `!` tag. The agent is waiting for you. |
+| Idle or done | Sleeping robot with cycling z's. A robot cheers briefly after finishing work. |
 | Unknown | Dimmed card with a resting sprite. |
-| Stale | Dimmed card after missed reports. It disappears at the drop threshold. |
+| Stale | Dimmed card with error eyes after missed reports. It disappears at the drop threshold. |
+
+Each agent has a saved body color, shape, headgear, and detail. Looks follow the agent ID if its display name changes. New robots use combinations that have yet to appear until all 7,680 have been used. Open an agent and press **random** to draw another look for all viewers. A red battery indicator appears at 85% context use or higher. Demo redraws last until the demo server restarts.
 
 System reduced-motion settings stop all sprite and card animations. On a phone, tap a card for a full-screen detail view.
 
@@ -187,10 +189,10 @@ System reduced-motion settings stop all sprite and card animations. On a phone, 
 | Boundary | Behavior |
 | --- | --- |
 | Who can read | Anyone who can reach the dashboard or its read endpoints. Keep the backend private and enforce viewer authentication at the proxy if needed. |
-| Who can write | Whoever holds the shared live ingest token can replace any machine’s live snapshot, submit totals under any alias, and lower stored daily totals through a recount. Demo mode rejects all ingestion. The browser exposes no agent controls. |
+| Who can write | Whoever holds the shared live ingest token can replace any machine’s live snapshot, submit totals under any alias, and lower stored daily totals through a recount. Anyone who can reach the dashboard can redraw a robot using `POST /api/look` with `X-Bot-Deck: 1`. Demo mode rejects ingestion and keeps redraws in memory. |
 | What leaves the machine by default | The configured machine alias, a hashed pane identifier, a neutral provider-and-card-ID label, eligible project basename, status, model and available usage, local price estimates, UTC daily totals, and Codex quota observations. The collector suppresses the project basename for the home directory and its ancestors. If `HOME` is unavailable, it omits project basenames and uses neutral names even if custom name sharing is enabled. Full working directories, raw transcript files, and session IDs stay on the collector. |
 | What is opt-in | Custom pane names, last prompts, and terminal or Claude AI titles each have an opt-in. Shared text can contain sensitive content, including paths pasted into it. |
-| What the server stores | Live cards and quotas stay in memory. Per-machine daily token totals are saved to `daily.json`. |
+| What the server stores | Live cards and quotas stay in memory. Per-machine daily token totals are saved to `daily.json`. The server saves robot looks to `looks.json` under each machine alias and collector agent ID hash. Display names are used to seed draws. |
 
 The OpenBot adapter reads selected agent metadata, session identifiers for local deduplication, and usage and activity summaries through read-only SQLite. It reads custom names and titles only when their sharing switches are enabled. It does not extract previews or descriptions from agent metadata, and it never queries OpenBot memories, messages, or wait records. Raw identifiers and database paths stay local. See [private deployment](docs/deployment.md) and the [security policy](SECURITY.md).
 
@@ -215,7 +217,7 @@ The OpenBot adapter reads selected agent metadata, session identifiers for local
 
 **Can I run multiple collectors?** Use a unique machine alias per host and one collector per alias. A snapshot replaces discovery for that alias. Sharing an alias can undercount usage because reports under that alias merge into the same ledger partition. An explicit recount can replace eligible days for that alias.
 
-**Can the dashboard control an agent?** The dashboard is read-only.
+**What can I change from the dashboard?** The **random** button changes the selected robot’s appearance for all viewers.
 
 ## Contributing
 

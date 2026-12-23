@@ -43,7 +43,7 @@ The example settings are based on the Dokploy application docs. [Git providers](
 
 ## Reverse proxy
 
-Route the application at the root of its hostname. Forward `POST /api/ingest` with its bearer header intact. If browser routes use Basic Auth, exclude that exact ingest path and method from viewer authentication because Basic and Bearer both use the same header. Keep the backend port private so viewers cannot bypass the proxy. The bot-deck server has no configurable read or idle connection deadlines. Enforce read and idle connection timeouts at the proxy, along with the body-size limit.
+Route the application at the root of its hostname. Forward `POST /api/ingest` with its bearer header intact. If browser routes use Basic Auth, exclude that exact ingest path and method from viewer authentication because Basic and Bearer both use the same header. Keep the backend port private so viewers cannot bypass the proxy. Forward the viewer route `POST /api/look` with its `X-Bot-Deck` header intact. The bot-deck server has no configurable read or idle connection deadlines. Enforce read and idle connection timeouts at the proxy, along with the body-size limit.
 
 ### Caddy
 
@@ -109,14 +109,15 @@ For same-machine use, keep the loopback bind. For multiple machines, connect the
 ## Backup and upgrade
 
 1. Record the deployed revision and the data volume name or bind path. Keep the secret environment in a separate protected backup.
-2. Stop or pause ingestion while taking a consistent backup, especially if you plan to replace the running container. Copy the data directory or its `daily.json` file. Live cards and rate observations recover from subsequent collector reports.
-3. With Compose, you can copy the file from the current service container into a protected folder before replacing the container. The file appears after the first successful ingest that changes totals.
+2. Stop the server while taking a consistent backup. Copy the data directory, including `daily.json` for totals and `looks.json` for robot appearances. Live cards and rate observations recover from subsequent collector reports.
+3. With Compose, you can copy both files from the current service container into a protected folder. Each file appears after its first successful write.
 
    ```sh
    mkdir -m 700 -p ./deck-backup
    docker compose stop bot-deck
    docker compose cp bot-deck:/data/daily.json ./deck-backup/daily.json
+   docker compose cp bot-deck:/data/looks.json ./deck-backup/looks.json
    ```
 
 4. Build or deploy the new revision with the same data mount and token. With Compose, run `docker compose up --build -d`. Check health, confirm that a collector can report, and compare the displayed UTC totals with the backup.
-5. For rollback, stop the new server before restoring the saved ledger to the original data volume. Preserve write access for UID/GID 65532 and start the previous revision against that volume.
+5. For rollback, stop the new server before restoring the saved data files to the original data volume. Preserve write access for UID/GID 65532 and start the previous revision against that volume.

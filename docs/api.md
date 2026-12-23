@@ -9,12 +9,18 @@ The native server exposes HTTP on the configured bind address. For remote access
 | `GET /`, `HEAD /` | `200`, embedded HTML dashboard | Anyone who can reach the server. |
 | `GET /app.css`, `HEAD /app.css` | `200`, embedded CSS | Same as the dashboard. |
 | `GET /app.js`, `HEAD /app.js` | `200`, embedded JavaScript | Same as the dashboard. |
+| `GET /bots.js`, `HEAD /bots.js` | `200`, embedded robot drawings | Same as the dashboard. |
 | `GET /healthz`, `HEAD /healthz` | `200`, plain-text `ok` with a newline | Checks the HTTP server. Collector activity is independent. |
 | `GET /api/state` | `200`, JSON object with `demo`, compact `agents`, `widgets`, and `rates` | Same as the dashboard. |
-| `GET /api/agent?machine=…&id=…` | `200`, full agent object with machine alias | Same as the dashboard. Returns `404` for a missing or dropped agent. |
+| `GET /api/agent?machine=…&id=…` | `200`, full agent object with machine alias, look, and act | Same as the dashboard. Returns `404` for a missing or dropped agent. |
+| `POST /api/look?machine=…&id=…` | `200`, JSON object with the new `look` | Requires `X-Bot-Deck: 1`. Returns `403` without it and `404` for a missing or dropped agent. Works in demo. |
 | `POST /api/ingest` | `204`, empty body | Live server with a valid shared bearer token. |
 
 HEAD returns the corresponding GET headers with an empty body. The server does not advertise cross-origin access. It sends no-store and content security headers. Unknown routes and unsupported method/path combinations return `404`.
+
+## Robot looks
+
+State cards and agent detail include `look`, an integer from 0 through 7679, and `act`, the server-selected animation state. Redraws use the same machine and ID query parameters as the detail route. The response returns the new look as `{"look":123}`. The server requires the custom header and does not grant CORS preflights. Live looks are persisted in `looks.json` by machine alias and collector agent ID hash. A name change keeps the current look. Draws reserve hidden and earlier looks until the 7,680 combinations are exhausted. Demo redraws stay in memory. See the [list of acts](design/DESIGN.md#states-and-acts).
 
 ## Ingestion
 
