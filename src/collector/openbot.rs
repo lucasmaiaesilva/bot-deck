@@ -56,7 +56,8 @@ impl<'a> OpenBot<'a> {
         wal.push("-wal");
         [self.database.as_path(), Path::new(&wal)].map(|path| {
             let metadata = fs::metadata(path).ok()?;
-            Some((metadata.len(), metadata.modified().ok()?))
+            // Reading can leave an empty log behind, which holds no changes.
+            (metadata.len() > 0).then_some((metadata.len(), metadata.modified().ok()?))
         })
     }
 
@@ -616,6 +617,12 @@ INSERT INTO agent_usage_activity VALUES
         let mut report = Report::default();
         report.claude_session_ids.insert("native-session".into());
         source.read(&mut report).unwrap();
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        let wal = Path::new(&wal);
+        if !wal.exists() {
+            fs::write(wal, []).unwrap();
+        }
         let card = &report.openbot_agents.as_ref().unwrap()[0];
         assert_eq!(
             (card.output, card.cache_read, card.context, card.turns),
