@@ -68,7 +68,11 @@ If the database exists, the collector uses the SQLite CLI on the agent machine t
 
 By default the collector stores `panes.json` under `bot-deck` in the OS cache directory. On macOS this is `~/Library/Caches`; on Windows it is `LOCALAPPDATA`; elsewhere it uses an absolute `XDG_CACHE_HOME` or falls back to `~/.cache`. Use `BOT_DECK_STATE_DIR` to override the location. Use one collector per state directory.
 
-The file contains hashed pane identifiers and local observation timestamps. The collector updates it after successful discovery, including during a dry run. The first successful snapshot establishes a baseline; panes already open on that snapshot can join older rollouts. If a pane appears later, the previous successful snapshot bounds how early its rollout could have started. Subsequent restarts retain that bound. Missing or unreadable history starts a new baseline. If no cache directory can be resolved, observation history stays in memory.
+The file stores hashed pane and card IDs, local observation timestamps, provider, foreground process group, terminal ID, and a hash of the Herdr session ID. The collector updates it after successful discovery, including during a dry run. It reads the foreground group and shell PID from Herdr’s `pane process-info` response. A shell-only or unavailable process reading preserves the last known card ID. After a failed process query, the collector skips the remaining process queries until the next snapshot. Process arguments and command lines are ignored.
+
+The card ID follows the running agent through session clears and collector restarts. Another foreground process in the same terminal gets a new ID. When Herdr changes the terminal ID after a restart, the same session can preserve the card ID across the process change. The collector waits up to 30 seconds if that session is temporarily unavailable. Short discovery gaps keep pane history for the return check. Entries expire after 30 days without a sighting. On upgrade, legacy pane IDs are preserved for panes present in the first successful snapshot.
+
+The first successful snapshot establishes a baseline so agents already running can join older rollouts. When a new occupant appears later, the previous successful snapshot bounds how early a matching Codex rollout could have started. Subsequent collector restarts retain that bound. Missing or unreadable history starts a new baseline. If no cache directory can be resolved, observation history stays in memory.
 
 ## Collect Claude usage limits
 

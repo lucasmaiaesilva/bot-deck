@@ -50,8 +50,13 @@ struct Pane {
     cwd: PathBuf,
     pane_id: Value,
     workspace_id: Value,
+    terminal_id: Option<Value>,
     terminal_title_stripped: Option<String>,
     agent_session: Option<SessionRef>,
+    #[serde(skip)]
+    process: Option<u64>,
+    #[serde(skip)]
+    occupant_id: Option<String>,
     #[serde(skip)]
     not_before: Option<SystemTime>,
 }
@@ -88,6 +93,40 @@ fn parse_herdr(bytes: &[u8]) -> Result<Vec<Pane>> {
         .collect())
 }
 
+fn parse_process_info(bytes: &[u8]) -> Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        result: ProcessResult,
+    }
+
+    #[derive(Deserialize)]
+    struct ProcessResult {
+        process_info: Option<ProcessInfo>,
+    }
+
+    #[derive(Deserialize)]
+    struct ProcessInfo {
+        foreground_process_group_id: Option<u64>,
+        shell_pid: Option<u64>,
+    }
+
+    let envelope: Envelope = serde_json::from_slice(bytes)?;
+    Ok(envelope.result.process_info.and_then(|info| {
+        let group = info.foreground_process_group_id?;
+        let shell = info.shell_pid?;
+        (group > 0 && shell > 0 && group != shell).then_some(group)
+    }))
+}
+
+fn read_pane_processes(panes: &mut [Pane], mut read: impl FnMut(&Value) -> Result<Option<u64>>) {
+    for pane in panes {
+        match read(&pane.pane_id) {
+            Ok(process) => pane.process = process,
+            Err(_) => break,
+        }
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct PaneHistory {
     last_poll: Option<SystemTime>,
@@ -97,24 +136,132 @@ struct PaneHistory {
 #[derive(Deserialize, Serialize)]
 struct PaneObservation {
     first_seen: SystemTime,
-    // Cold-start panes have no known birth interval. A pane first appearing later
-    // cannot be older than the last successful snapshot in which it was absent.
+    // A new occupant's rollout cannot predate the last successful snapshot.
     not_before: Option<SystemTime>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    agent: Option<Provider>,
+    #[serde(default)]
+    process: Option<u64>,
+    #[serde(default)]
+    terminal: Option<Value>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    waiting_since: Option<SystemTime>,
+    #[serde(default)]
+    last_seen: Option<SystemTime>,
+}
+
+impl PaneObservation {
+    fn new(
+        pane: &Pane,
+        session: Option<String>,
+        now: SystemTime,
+        last_poll: Option<SystemTime>,
+    ) -> Self {
+        let birth = match pane.process {
+            Some(process) => serde_json::json!(process),
+            None => serde_json::json!(
+                now.duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ),
+        };
+        let encoded = serde_json::json!([pane.workspace_id, pane.pane_id, pane.terminal_id, birth])
+            .to_string();
+        let mut observation = Self {
+            first_seen: now,
+            not_before: last_poll.filter(|at| *at <= now),
+            id: Some(stable_id(encoded.as_bytes())),
+            agent: None,
+            process: None,
+            terminal: None,
+            session: None,
+            waiting_since: None,
+            last_seen: Some(now),
+        };
+        observation.adopt(pane, session);
+        observation
+    }
+
+    fn adopt(&mut self, pane: &Pane, session: Option<String>) {
+        self.agent = Some(pane.agent);
+        self.process = pane.process;
+        self.terminal = pane.terminal_id.clone();
+        self.session = session;
+        self.waiting_since = None;
+    }
+
+    fn keep(&mut self, pane: &Pane, session: Option<&str>, now: SystemTime) -> bool {
+        if self.process.is_none() {
+            self.adopt(pane, session.map(str::to_owned));
+            return true;
+        }
+        if pane.process.is_none() {
+            return true;
+        }
+        if self.process == pane.process {
+            self.adopt(pane, session.map(str::to_owned));
+            return true;
+        }
+        let terminal_changed = self
+            .terminal
+            .as_ref()
+            .zip(pane.terminal_id.as_ref())
+            .is_some_and(|(old, new)| old != new);
+        if terminal_changed && let Some(previous_session) = self.session.as_deref() {
+            let waiting_expired = self.waiting_since.is_some_and(|since| {
+                now.duration_since(since).unwrap_or_default() >= Duration::from_secs(30)
+            });
+            if !waiting_expired {
+                if session == Some(previous_session) {
+                    self.adopt(pane, session.map(str::to_owned));
+                    return true;
+                }
+                if session.is_none() {
+                    self.waiting_since.get_or_insert(now);
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 impl PaneHistory {
     fn observe(&mut self, panes: &mut [Pane], now: SystemTime) {
-        let mut current = BTreeMap::new();
+        self.panes.retain(|_, observation| {
+            observation.last_seen.is_none_or(|seen| {
+                now.duration_since(seen).unwrap_or_default() < Duration::from_secs(30 * 86400)
+            })
+        });
         for pane in panes {
             let key = pane.key();
-            let observation = self.panes.remove(&key).unwrap_or(PaneObservation {
-                first_seen: now,
-                not_before: self.last_poll.filter(|at| *at <= now),
-            });
+            let session = pane
+                .agent_session
+                .as_ref()
+                .map(|session| stable_id(session.value.as_bytes()));
+            let previous = self.panes.remove(&key);
+            let mut observation = match previous {
+                Some(mut observation) => {
+                    if observation.keep(pane, session.as_deref(), now) {
+                        observation
+                    } else {
+                        PaneObservation::new(pane, session, now, self.last_poll)
+                    }
+                }
+                None => PaneObservation::new(pane, session, now, self.last_poll),
+            };
+            pane.occupant_id.clone_from(&observation.id);
             pane.not_before = observation.not_before;
-            current.insert(key, observation);
+            observation.last_seen = Some(now);
+            self.panes.insert(key, observation);
         }
-        self.panes = current;
+        // A legacy row can seed the first snapshot only if its pane is present.
+        self.panes
+            .retain(|_, observation| observation.last_seen.is_some());
         self.last_poll = Some(now);
     }
 
@@ -192,11 +339,19 @@ impl Source for Herdr {
     }
 
     fn read(&mut self, report: &mut Report) -> Result<()> {
-        let mut command = Command::new(config::get("HERDR_BIN").unwrap_or_else(|| "herdr".into()));
+        let binary = config::get("HERDR_BIN").unwrap_or_else(|| "herdr".into());
+        let mut command = Command::new(&binary);
         command.args(["api", "snapshot"]);
         let output = source_output(&mut command)?;
         let mut panes = parse_herdr(&output)?;
-        self.history.observe(&mut panes, SystemTime::now());
+        let now = SystemTime::now();
+        read_pane_processes(&mut panes, |id| {
+            let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
+            let mut command = Command::new(&binary);
+            command.args(["pane", "process-info", "--pane", &id]);
+            parse_process_info(&source_output(&mut command)?)
+        });
+        self.history.observe(&mut panes, now);
         if let Some(path) = &self.state_path {
             let failed = self.history.save(path).is_err();
             if failed && !self.save_failed {
@@ -916,6 +1071,10 @@ fn matches(
             modified <= now && earliest.is_none_or(|earliest| modified >= earliest)
         })
     };
+    let after_birth = |pane: &Pane, session: &Session| {
+        pane.not_before
+            .is_none_or(|floor| session.started.is_some_and(|started| started >= floor))
+    };
     let mut matches = vec![None; panes.len()];
     let mut claimed = HashSet::new();
     let mut ordered: Vec<_> = (0..panes.len()).collect();
@@ -940,6 +1099,7 @@ fn matches(
                         Provider::Codex => {
                             session.provider == Some(Provider::Codex)
                                 && recent(session)
+                                && after_birth(pane, session)
                                 && claimed.insert(candidate)
                         }
                         Provider::Openbot | Provider::Other => false,
@@ -958,9 +1118,7 @@ fn matches(
                 !claimed.contains(candidate)
                     && session.cwd.as_ref() == Some(&pane.cwd)
                     && recent(session)
-                    && pane
-                        .not_before
-                        .is_none_or(|floor| session.started.is_some_and(|started| started >= floor))
+                    && after_birth(pane, session)
             })
             .max_by_key(|(_, session)| session.modified)
             .map(|(candidate, _)| {
@@ -1008,7 +1166,7 @@ fn stable_id(bytes: &[u8]) -> String {
 fn join(pane: &Pane, session: Option<&Session>, options: &DisplayOptions<'_>) -> Agent {
     let usage = session.and_then(|s| s.usage);
     let project = project_name(&pane.cwd, options.home);
-    let id = pane.key();
+    let id = pane.occupant_id.clone().unwrap_or_else(|| pane.key());
     let kind = match pane.agent {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
@@ -1902,6 +2060,285 @@ not json
         );
         assert_eq!(matches(&panes, &sessions, after, age), [Some(1), Some(0)]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn observed_pane(
+        agent: Provider,
+        process: Option<u64>,
+        terminal: u64,
+        session: Option<&str>,
+    ) -> Pane {
+        let mut pane = codex_panes().remove(0);
+        pane.agent = agent;
+        pane.process = process;
+        pane.terminal_id = Some(terminal.into());
+        pane.agent_session = session.map(|value| SessionRef {
+            value: value.into(),
+        });
+        pane
+    }
+
+    fn observe_card(history: &mut PaneHistory, pane: &mut Pane, now: SystemTime) -> Agent {
+        history.observe(std::slice::from_mut(pane), now);
+        join(pane, None, &options(&BTreeMap::new()))
+    }
+
+    fn history_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 86400)
+    }
+
+    #[test]
+    fn process_info_reads_only_the_foreground_group_and_ignores_the_shell() {
+        let info = |group, shell| {
+            serde_json::json!({
+                "result": {"process_info": {
+                    "foreground_process_group_id": group, "shell_pid": shell,
+                    "argv": {"arbitrary": ["synthetic secret"]}, "cmdline": 12,
+                }}
+            })
+            .to_string()
+        };
+        assert_eq!(
+            parse_process_info(info(200, 100).as_bytes()).unwrap(),
+            Some(200)
+        );
+        assert_eq!(parse_process_info(info(100, 100).as_bytes()).unwrap(), None);
+        assert_eq!(
+            parse_process_info(br#"{"result":{"process_info":{"shell_pid":100}}}"#).unwrap(),
+            None
+        );
+        assert!(parse_process_info(br#"{"error":"unavailable"}"#).is_err());
+    }
+
+    #[test]
+    fn a_failed_process_query_leaves_the_remaining_panes_unknown() {
+        let mut panes = (1..=4)
+            .map(|id| {
+                let mut pane = observed_pane(Provider::Codex, None, 1, None);
+                pane.pane_id = id.into();
+                pane
+            })
+            .collect::<Vec<_>>();
+        let mut requested = Vec::new();
+        read_pane_processes(&mut panes, |id| {
+            let id = id.as_u64().unwrap();
+            requested.push(id);
+            match id {
+                1 => Ok(None),
+                2 => Ok(Some(200)),
+                _ => Err("synthetic query failure".into()),
+            }
+        });
+        assert_eq!(requested, [1, 2, 3]);
+        assert_eq!(
+            panes.iter().map(|pane| pane.process).collect::<Vec<_>>(),
+            [None, Some(200), None, None]
+        );
+    }
+
+    #[test]
+    fn legacy_history_keeps_the_pane_hash_only_for_panes_seen_on_the_first_snapshot() {
+        let reference = observed_pane(Provider::Codex, Some(100), 1, Some("old-session"));
+        let legacy_id = reference.key();
+        let mut absent = observed_pane(Provider::Claude, Some(200), 1, None);
+        absent.pane_id = 9.into();
+        let absent_key = absent.key();
+        let now = history_time();
+        let legacy = serde_json::json!({
+            "last_poll": now,
+            "panes": {
+                &legacy_id: {"first_seen": now, "not_before": null},
+                &absent_key: {"first_seen": now, "not_before": null},
+            }
+        });
+        let mut history: PaneHistory = serde_json::from_value(legacy).unwrap();
+        let mut present = reference;
+        let card = observe_card(&mut history, &mut present, now);
+        assert_eq!(card.id, legacy_id);
+        assert_eq!(history.panes[&legacy_id].process, Some(100));
+        assert_ne!(
+            observe_card(&mut history, &mut absent, now + Duration::from_secs(1)).id,
+            absent_key
+        );
+    }
+
+    #[test]
+    fn a_process_swap_changes_the_id_even_when_herdr_still_reports_the_previous_session() {
+        for (old_agent, new_agent) in [
+            (Provider::Claude, Provider::Claude),
+            (Provider::Codex, Provider::Codex),
+            (Provider::Claude, Provider::Codex),
+        ] {
+            for next_session in ["old-session", "new-session"] {
+                let mut history = PaneHistory::default();
+                let now = history_time();
+                let first = observe_card(
+                    &mut history,
+                    &mut observed_pane(old_agent, Some(100), 1, Some("old-session")),
+                    now,
+                );
+                let mut next = observed_pane(new_agent, Some(200), 1, Some(next_session));
+                let second = observe_card(&mut history, &mut next, now + Duration::from_secs(1));
+                assert_ne!(first.id, second.id);
+                assert_eq!(second.origin, new_agent);
+                assert!(second.name.ends_with(&second.id[..8]));
+                assert_eq!(next.not_before, Some(now));
+                if new_agent == Provider::Codex {
+                    let sessions = [codex_rollout(
+                        next_session,
+                        now - Duration::from_secs(1),
+                        now,
+                    )];
+                    assert_eq!(
+                        matches(&[next], &sessions, now, Duration::from_secs(10)),
+                        [None]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_the_session_keeps_the_process_id_and_updates_the_session_hash() {
+        let mut history = PaneHistory::default();
+        let now = history_time();
+        let mut pane = observed_pane(Provider::Claude, Some(100), 1, Some("previous-session"));
+        let first = observe_card(&mut history, &mut pane, now);
+        pane.agent_session = Some(SessionRef {
+            value: "cleared-session".into(),
+        });
+        let card = observe_card(&mut history, &mut pane, now + Duration::from_secs(1));
+        assert_eq!(card.id, first.id);
+        assert_eq!(
+            history.panes[&pane.key()].session.as_deref(),
+            Some(stable_id(b"cleared-session").as_str())
+        );
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("cleared-session")
+        );
+    }
+
+    #[test]
+    fn persisted_ids_survive_collector_restart_for_the_first_and_second_occupants() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("pane-occupant-{}", std::process::id()));
+        let file = dir.join("panes.json");
+        let now = history_time();
+        let mut history = PaneHistory::default();
+        let mut previous = None;
+        for process in [100, 200] {
+            let mut pane =
+                observed_pane(Provider::Claude, Some(process), 1, Some("recorded-session"));
+            let card = observe_card(&mut history, &mut pane, now);
+            assert_ne!(previous.as_deref(), Some(card.id.as_str()));
+            history.save(&file).unwrap();
+            history = PaneHistory::load(&file).unwrap();
+            let mut pane =
+                observed_pane(Provider::Claude, Some(process), 1, Some("recorded-session"));
+            assert_eq!(observe_card(&mut history, &mut pane, now).id, card.id);
+            previous = Some(card.id);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_herdr_restart_reuses_a_known_session_and_waits_up_to_thirty_seconds_for_one() {
+        let now = history_time();
+        for (new_session, elapsed, keep) in [
+            (Some("original"), 0, true),
+            (Some("different"), 0, false),
+            (Some("original"), 29, true),
+            (None, 30, false),
+            (Some("original"), 30, false),
+        ] {
+            let mut history = PaneHistory::default();
+            let mut pane = observed_pane(Provider::Claude, Some(100), 1, Some("original"));
+            let first = observe_card(&mut history, &mut pane, now);
+            let restarted = now + Duration::from_secs(5);
+            if elapsed > 0 {
+                let mut waiting = observed_pane(Provider::Claude, Some(200), 2, None);
+                assert_eq!(
+                    observe_card(&mut history, &mut waiting, restarted).id,
+                    first.id
+                );
+                if elapsed == 30 {
+                    assert_eq!(
+                        observe_card(
+                            &mut history,
+                            &mut waiting,
+                            restarted + Duration::from_secs(29)
+                        )
+                        .id,
+                        first.id
+                    );
+                }
+            }
+            let mut pane = observed_pane(Provider::Claude, Some(200), 2, new_session);
+            let observed = observe_card(
+                &mut history,
+                &mut pane,
+                restarted + Duration::from_secs(elapsed),
+            );
+            assert_eq!(observed.id == first.id, keep);
+            assert_eq!(history.panes[&pane.key()].process, Some(200));
+            assert!(history.panes[&pane.key()].waiting_since.is_none());
+        }
+    }
+
+    #[test]
+    fn unknown_process_keeps_the_occupant_and_retains_the_last_known_identity() {
+        let now = history_time();
+        let mut history = PaneHistory::default();
+        let mut original = observed_pane(Provider::Claude, Some(100), 1, Some("original"));
+        let first = observe_card(&mut history, &mut original, now);
+        let mut unknown = observed_pane(Provider::Codex, None, 2, Some("unrelated"));
+        assert_eq!(
+            observe_card(&mut history, &mut unknown, now + Duration::from_secs(1)).id,
+            first.id
+        );
+        let known = &history.panes[&original.key()];
+        assert_eq!(
+            (known.agent, known.process, known.terminal.as_ref()),
+            (Some(Provider::Claude), Some(100), Some(&1.into()))
+        );
+        assert_eq!(
+            known.session.as_deref(),
+            Some(stable_id(b"original").as_str())
+        );
+        let mut resumed = observed_pane(Provider::Claude, Some(200), 2, Some("original"));
+        assert_eq!(
+            observe_card(&mut history, &mut resumed, now + Duration::from_secs(2)).id,
+            first.id
+        );
+
+        let mut history = PaneHistory::default();
+        let mut unseen = observed_pane(Provider::Claude, None, 1, None);
+        let id = observe_card(&mut history, &mut unseen, now).id;
+        assert_ne!(id, unseen.key());
+        assert_eq!(
+            observe_card(&mut history, &mut original, now + Duration::from_secs(1)).id,
+            id
+        );
+    }
+
+    #[test]
+    fn panes_returning_from_a_gap_are_checked_and_thirty_day_old_history_is_pruned() {
+        let now = history_time();
+        for process in [100, 200] {
+            let mut history = PaneHistory::default();
+            let mut original = observed_pane(Provider::Claude, Some(100), 1, Some("original"));
+            let first = observe_card(&mut history, &mut original, now);
+            history.observe(&mut [], now + Duration::from_secs(1));
+            assert!(history.panes.contains_key(&original.key()));
+            let mut returning = observed_pane(Provider::Claude, Some(process), 1, Some("original"));
+            let next = observe_card(&mut history, &mut returning, now + Duration::from_secs(2));
+            assert_eq!(next.id == first.id, process == 100);
+            history.observe(&mut [], now + Duration::from_secs(30 * 86400 + 2));
+            assert!(history.panes.is_empty());
+        }
     }
 
     #[test]

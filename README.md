@@ -180,7 +180,7 @@ Cards sort by working, blocked, idle, done, unknown, then stale, with ties order
 | Unknown | Dimmed card with a resting sprite. |
 | Stale | Dimmed card with error eyes after missed reports. It disappears at the drop threshold. |
 
-Each agent has a saved body color, shape, headgear, and detail. Looks follow the agent ID if its display name changes. New robots use combinations that have yet to appear until all 7,680 have been used. Open an agent and press **random** to draw another look for all viewers. A red battery indicator appears at 85% context use or higher. Demo redraws last until the demo server restarts.
+Each agent has a saved body color, shape, headgear, and detail. Looks follow the running agent through display-name changes and session clears. A new occupant in the same Herdr pane gets its own look. New robots use combinations that have yet to appear until all 7,680 have been used. Open an agent and press **random** to draw another look for all viewers. A red battery indicator appears at 85% context use or higher. Demo redraws last until the demo server restarts.
 
 System reduced-motion settings stop all sprite and card animations. On a phone, tap a card for a full-screen detail view.
 
@@ -190,7 +190,7 @@ System reduced-motion settings stop all sprite and card animations. On a phone, 
 | --- | --- |
 | Who can read | Anyone who can reach the dashboard or its read endpoints. Keep the backend private and enforce viewer authentication at the proxy if needed. |
 | Who can write | Whoever holds the shared live ingest token can replace any machine’s live snapshot, submit totals under any alias, and lower stored daily totals through a recount. Anyone who can reach the dashboard can redraw a robot using `POST /api/look` with `X-Bot-Deck: 1`. Demo mode rejects ingestion and keeps redraws in memory. |
-| What leaves the machine by default | The configured machine alias, a hashed pane identifier, a neutral provider-and-card-ID label, eligible project basename, status, model and available usage, local price estimates, UTC daily totals, and Codex quota observations. The collector suppresses the project basename for the home directory and its ancestors. If `HOME` is unavailable, it omits project basenames and uses neutral names even if custom name sharing is enabled. Full working directories, raw transcript files, and session IDs stay on the collector. |
+| What leaves the machine by default | The configured machine alias, a hashed agent identifier, a neutral provider-and-card-ID label, eligible project basename, status, model and available usage, local price estimates, UTC daily totals, and Codex quota observations. The collector suppresses the project basename for the home directory and its ancestors. If `HOME` is unavailable, it omits project basenames and uses neutral names even if custom name sharing is enabled. Full working directories, raw transcript files, and session IDs stay on the collector. |
 | What is opt-in | Custom pane names, last prompts, and terminal or Claude AI titles each have an opt-in. Shared text can contain sensitive content, including paths pasted into it. |
 | What the server stores | Live cards and quotas stay in memory. Per-machine daily token totals are saved to `daily.json`. The server saves robot looks to `looks.json` under each machine alias and collector agent ID hash. Display names are used to seed draws. |
 

@@ -12,7 +12,7 @@ The dashboard uses plain HTML, CSS, and JavaScript with embedded assets.
 
 ## Robot looks
 
-The SVG uses an 11 × 9 grid with crisp edges and visible overflow for headgear and indicators. A look encodes one of 7,680 combinations of 10 body colors, 8 shapes, 16 headgear options, and 6 details. The server keeps each look by machine alias and collector agent ID hash. The display name seeds the draw. Draws exclude every reserved combination and minimize color, body, and headgear matches with visible robots. Once all 7,680 combinations are reserved, the server reuses the oldest hidden look. The random button redraws the selected robot for everyone. Cards and the detail stage use the same drawing.
+The SVG uses an 11 × 9 grid with crisp edges and visible overflow for headgear and indicators. A look encodes one of 7,680 combinations of 10 body colors, 8 shapes, 16 headgear options, and 6 details. The server keeps each look by machine alias and collector agent ID hash. In Herdr, that ID follows the running occupant through session clears and changes when a different agent takes over the pane. The display name seeds the draw. Draws exclude every reserved combination and minimize color, body, and headgear matches with visible robots. Once all 7,680 combinations are reserved, the server reuses the oldest hidden look. The random button redraws the selected robot for everyone. Cards and the detail stage use the same drawing.
 
 ## States and acts
 

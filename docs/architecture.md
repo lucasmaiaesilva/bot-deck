@@ -16,7 +16,7 @@ bot-deck ships one Rust executable. Run `collect` as the local agent user on eac
 ## Data flow
 
 1. Each enabled adapter reads its source. If Herdr fails, discovery is null and the log adapters can still contribute totals.
-2. The collector joins by session ID when available. For Codex panes without an ID, it can use one unclaimed, recent rollout from the same working directory. It sends the project basename when eligible and a pane identifier computed with stable FNV-1a. Home paths and their ancestors omit the basename. Paths used for matching stay local.
+2. The collector joins by session ID when available. For Codex panes without a session ID, it can use one unclaimed, recent rollout from the same working directory. Codex matches also honor the occupant’s earliest possible start time when known. The collector sends the project basename when eligible and an agent ID computed with stable FNV-1a. Home paths and their ancestors omit the basename. Paths used for matching stay local.
 3. The collector posts one snapshot with the shared bearer token. In dry-run mode it prints that JSON locally.
 4. The server validates the request and merges per-machine daily totals. It updates live state, assigns robot looks, and attempts to persist changes.
 5. The server ages discovery using monotonic time. A browser request reads compact cards, aggregates, and eligible rate windows. The browser requests full details for the selected card separately.
@@ -142,7 +142,7 @@ A successful discovery array replaces the previous one and resets its clock. A n
 
 ### Robot look storage
 
-`BOT_DECK_DATA_DIR/looks.json` stores pairs of a key and a value object. The key is `[machine_alias, agent_id]`, using the collector’s stable hash of the Herdr workspace and pane or the OpenBot agent ID. The value has `look`, `roll`, and the last `seen` UTC day. A display name seeds each draw in memory. Renames and restarts preserve the look when the machine alias and agent ID stay the same. A previous look replaced by a redraw is reserved with a null key.
+`BOT_DECK_DATA_DIR/looks.json` stores pairs of a key and a value object. The key is `[machine_alias, agent_id]`, using the collector’s stable hash for the Herdr pane occupant or OpenBot agent ID. Herdr IDs incorporate workspace, pane, terminal, and foreground process group, with a first-seen timestamp when the process is unknown. Collector history preserves the ID for the same occupant, including a Herdr restart that resumes the same session. The value has `look`, `roll`, and the last `seen` UTC day. A display name seeds each draw in memory. Renames and restarts preserve the look when the machine alias and agent ID stay the same. A previous look replaced by a redraw is reserved with a null key.
 
 The server starts with 64 seeded candidates and scores available looks against visible robots. If those attempts produce no zero-cost candidate, it searches every free combination for the lowest score. Hidden and previously redrawn looks remain reserved. At the 7,680-entry limit, a draw reuses the oldest hidden look, including earlier looks retired by redraws. Current visible looks stay reserved, including the selected robot’s current look during a redraw.
 
